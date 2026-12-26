@@ -1,0 +1,10 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated runtime captures & 3D scan artifacts
+test_output/
+snapshots/
+scan_output/

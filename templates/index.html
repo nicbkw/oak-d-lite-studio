@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Luxonis OAK-D Lite — Spatial AI &amp; Vision Studio</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-icon">OAK</div>
+      <div>
+        <h1>Luxonis OAK-D Lite Studio</h1>
+        <p class="subtitle">Movidius Myriad X VPU &bull; 10-Stream Unified Spatial AI &amp; Stereo Vision</p>
+      </div>
+    </div>
+
+    <div class="status-pills">
+      <div class="pill" id="pill-state">
+        <span class="dot" id="dot-state"></span>
+        <span id="txt-state">Connecting...</span>
+      </div>
+      <div class="pill mono" id="pill-fps">RGB -- fps</div>
+      <div class="pill mono" id="pill-temp">-- &deg;C</div>
+      <div class="pill mono" id="pill-usb">USB --</div>
+      <button class="btn btn-secondary" id="btn-snapshot" title="Save multi-channel snapshot bundle">
+        Snapshot
+      </button>
+      <button class="btn btn-ghost" id="btn-reconnect" title="Reboot &amp; reconnect OAK-D Lite">
+        Reconnect
+      </button>
+    </div>
+  </header>
+
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="studio">Live Studio &amp; 3D Measure</button>
+    <button class="tab" data-tab="vpu">VPU Vision &amp; Stereo Lab</button>
+    <button class="tab" data-tab="isp">Camera ISP Controls</button>
+    <button class="tab" data-tab="scanner">3D Scanner &amp; Viewer</button>
+    <button class="tab" data-tab="telemetry">Hardware &amp; Calibration</button>
+  </nav>
+
+  <main class="workspace">
+    <!-- ================================================================
+         TAB 1: LIVE STUDIO & 3D MEASUREMENT
+         ================================================================ -->
+    <section class="tab-panel active" id="tab-studio">
+      <div class="studio-grid">
+        <div class="card stage-card">
+          <div class="card-header">
+            <div class="feed-selector" id="feed-selector">
+              <button class="chip active" data-feed="spatial_ai">Spatial AI (YOLO)</button>
+              <button class="chip" data-feed="quad">2&times;2 Quad View</button>
+              <button class="chip" data-feed="blend">RGB + Depth Blend</button>
+              <button class="chip" data-feed="depth">Metric Depth</button>
+              <button class="chip" data-feed="disparity">Disparity</button>
+              <button class="chip" data-feed="rgb">Raw RGB</button>
+              <button class="chip" data-feed="edges">VPU Edges</button>
+              <button class="chip" data-feed="features">Optical Flow</button>
+              <button class="chip" data-feed="anaglyph">3D Anaglyph</button>
+              <button class="chip" data-feed="confidence">Confidence</button>
+              <button class="chip" data-feed="left">Left Mono</button>
+              <button class="chip" data-feed="right">Right Mono</button>
+            </div>
+            <div class="stage-tools">
+              <button class="btn btn-small btn-secondary" id="btn-split-toggle">Split RGB / Depth</button>
+              <button class="btn btn-small btn-ghost" id="btn-clear-measure">Clear 3D Pins</button>
+            </div>
+          </div>
+
+          <div class="stage-viewport" id="stage-single">
+            <div class="video-wrap" id="video-wrap-main">
+              <img id="img-main" alt="OAK-D Lite Live Stream" />
+              <canvas id="overlay-measure" class="measure-overlay"></canvas>
+            </div>
+            <p class="hint">
+              Click anywhere on RGB, Spatial AI, Depth, or Blend views to probe calibrated 3D (X, Y, Z) mm coordinates. Click a 2nd point to measure 3D distance!
+            </p>
+          </div>
+
+          <div class="stage-split hidden" id="stage-split">
+            <div class="split-pane">
+              <span class="pane-badge">Spatial AI (RGB + YOLOv6-Nano)</span>
+              <img id="img-split-left" alt="Spatial AI stream" />
+            </div>
+            <div class="split-pane">
+              <span class="pane-badge">Aligned Metric Depth</span>
+              <img id="img-split-right" alt="Depth stream" />
+            </div>
+          </div>
+        </div>
+
+        <aside class="sidebar">
+          <!-- 3D Spatial Measurement Readout -->
+          <div class="card">
+            <div class="card-header">
+              <h2>3D Spatial Probe &amp; Ruler</h2>
+              <span class="badge mono" id="measure-badge">Click video</span>
+            </div>
+            <div class="measure-readout" id="measure-readout">
+              <div class="empty-note">Click any point on the live stream to measure calibrated 3D position in mm.</div>
+            </div>
+          </div>
+
+          <!-- Live Spatial AI Detections -->
+          <div class="card">
+            <div class="card-header">
+              <h2>Spatial AI Detections</h2>
+              <span class="badge mono" id="det-count">0 objects</span>
+            </div>
+            <div class="det-list" id="det-list">
+              <div class="empty-note">No objects above confidence threshold.</div>
+            </div>
+          </div>
+
+          <!-- Display & Depth Tuning -->
+          <div class="card">
+            <div class="card-header">
+              <h2>Depth &amp; Overlay Tuning</h2>
+            </div>
+            <div class="controls-stack">
+              <label class="ctrl-row">
+                <span>Depth Colormap</span>
+                <select id="sel-colormap">
+                  {% for cm in colormaps %}
+                  <option value="{{ cm }}">{{ cm|capitalize }}</option>
+                  {% endfor %}
+                </select>
+              </label>
+
+              <label class="ctrl-row">
+                <span>Min Depth <strong class="mono" id="val-dmin">250 mm</strong></span>
+                <input type="range" id="rng-dmin" min="100" max="3000" step="50" value="250" />
+              </label>
+
+              <label class="ctrl-row">
+                <span>Max Depth <strong class="mono" id="val-dmax">3500 mm</strong></span>
+                <input type="range" id="rng-dmax" min="500" max="10000" step="100" value="3500" />
+              </label>
+
+              <label class="ctrl-row">
+                <span>RGB/Depth Blend <strong class="mono" id="val-blend">45%</strong></span>
+                <input type="range" id="rng-blend" min="0" max="100" step="5" value="45" />
+              </label>
+
+              <label class="ctrl-row">
+                <span>AI Confidence <strong class="mono" id="val-conf">45%</strong></span>
+                <input type="range" id="rng-conf" min="25" max="95" step="5" value="45" />
+              </label>
+
+              <label class="ctrl-check">
+                <input type="checkbox" id="chk-ai-labels" checked />
+                <span>Show 3D bounding box labels</span>
+              </label>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         TAB 2: VPU COMPUTER VISION & STEREO LAB
+         ================================================================ -->
+    <section class="tab-panel" id="tab-vpu">
+      <div class="vpu-toolbar card">
+        <div class="vpu-toolbar-inner">
+          <div>
+            <h2>Movidius Myriad X On-Chip Computer Vision &amp; Stereo Pair</h2>
+            <p class="muted">Running simultaneously on the VPU hardware accelerators with zero host CPU stereo load.</p>
+          </div>
+          <div class="inline-controls">
+            <label class="inline-field">
+              <span>Edge Style</span>
+              <select id="sel-edge-style">
+                <option value="cyan">Neon Cyan</option>
+                <option value="green">Matrix Green</option>
+                <option value="gray">Raw Grayscale</option>
+              </select>
+            </label>
+            <label class="inline-field">
+              <span>Motion Trails: <strong class="mono" id="val-trails">12</strong></span>
+              <input type="range" id="rng-trails" min="2" max="25" value="12" />
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="vpu-grid">
+        <div class="card feed-tile">
+          <div class="card-header">
+            <h3>Hardware Sobel EdgeDetector</h3>
+            <span class="badge mono" id="fps-edge">-- fps</span>
+          </div>
+          <img id="img-vpu-edges" alt="VPU Edge Detector" />
+        </div>
+
+        <div class="card feed-tile">
+          <div class="card-header">
+            <h3>Hardware Optical Flow FeatureTracker</h3>
+            <span class="badge mono" id="badge-features">-- pts</span>
+          </div>
+          <img id="img-vpu-features" alt="VPU Feature Tracker" />
+        </div>
+
+        <div class="card feed-tile">
+          <div class="card-header">
+            <h3>Stereo Depth Confidence Map</h3>
+            <span class="badge mono">OV7251 Pair</span>
+          </div>
+          <img id="img-vpu-confidence" alt="Stereo Confidence Map" />
+        </div>
+
+        <div class="card feed-tile">
+          <div class="card-header">
+            <h3>Red-Cyan 3D Stereo Anaglyph</h3>
+            <span class="badge mono">7.5 cm Baseline</span>
+          </div>
+          <img id="img-vpu-anaglyph" alt="3D Stereo Anaglyph" />
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         TAB 3: LIVE HARDWARE CAMERA ISP CONTROLS
+         ================================================================ -->
+    <section class="tab-panel" id="tab-isp">
+      <div class="isp-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>Sony IMX214 13MP Color Sensor — Live Preview</h2>
+            <button class="btn btn-small btn-secondary" id="btn-isp-reset">Reset Auto Defaults</button>
+          </div>
+          <div class="video-wrap">
+            <img id="img-isp-rgb" alt="Sony IMX214 RGB Preview" />
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>On-Chip ISP &amp; Exposure Controls</h2>
+            <span class="badge">Live Hardware</span>
+          </div>
+
+          <div class="controls-stack">
+            <div class="control-group">
+              <h3>Exposure &amp; Gain</h3>
+              <label class="ctrl-check">
+                <input type="checkbox" id="chk-ae" checked />
+                <span>Auto Exposure (AE)</span>
+              </label>
+
+              <label class="ctrl-row" id="row-exp-comp">
+                <span>AE Compensation <strong class="mono" id="val-exp-comp">0</strong></span>
+                <input type="range" id="rng-exp-comp" min="-9" max="9" value="0" />
+              </label>
+
+              <label class="ctrl-row">
+                <span>Manual Exposure <strong class="mono" id="val-exp-us">10000 &micro;s</strong></span>
+                <input type="range" id="rng-exp-us" min="200" max="33000" step="200" value="10000" disabled />
+              </label>
+
+              <label class="ctrl-row">
+                <span>Manual ISO <strong class="mono" id="val-iso">400</strong></span>
+                <input type="range" id="rng-iso" min="100" max="1600" step="50" value="400" disabled />
+              </label>
+            </div>
+
+            <div class="control-group">
+              <h3>White Balance</h3>
+              <label class="ctrl-check">
+                <input type="checkbox" id="chk-awb" checked />
+                <span>Auto White Balance (AWB)</span>
+              </label>
+              <label class="ctrl-row">
+                <span>Color Temperature <strong class="mono" id="val-wb">4500 K</strong></span>
+                <input type="range" id="rng-wb" min="1500" max="10000" step="100" value="4500" disabled />
+              </label>
+            </div>
+
+            <div class="control-group">
+              <h3>ISP Image Processing</h3>
+              <label class="ctrl-row">
+                <span>Brightness <strong class="mono" id="val-bright">0</strong></span>
+                <input type="range" id="rng-bright" min="-10" max="10" value="0" />
+              </label>
+              <label class="ctrl-row">
+                <span>Contrast <strong class="mono" id="val-contrast">0</strong></span>
+                <input type="range" id="rng-contrast" min="-10" max="10" value="0" />
+              </label>
+              <label class="ctrl-row">
+                <span>Saturation <strong class="mono" id="val-sat">0</strong></span>
+                <input type="range" id="rng-sat" min="-10" max="10" value="0" />
+              </label>
+              <label class="ctrl-row">
+                <span>Sharpness <strong class="mono" id="val-sharp">1</strong></span>
+                <input type="range" id="rng-sharp" min="0" max="4" value="1" />
+              </label>
+              <label class="ctrl-row">
+                <span>Luma Denoise <strong class="mono" id="val-luma">1</strong></span>
+                <input type="range" id="rng-luma" min="0" max="4" value="1" />
+              </label>
+              <label class="ctrl-row">
+                <span>Chroma Denoise <strong class="mono" id="val-chroma">1</strong></span>
+                <input type="range" id="rng-chroma" min="0" max="4" value="1" />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         TAB 4: 3D SCANNER & INTERACTIVE 3D POINT CLOUD VIEWER
+         ================================================================ -->
+    <section class="tab-panel" id="tab-scanner">
+      <div class="scanner-grid">
+        <div class="card viewer-card">
+          <div class="card-header">
+            <div>
+              <h2>Interactive 3D Point Cloud &amp; Scan Viewer</h2>
+              <span class="muted small" id="viewer-meta">Drag to orbit &bull; Scroll to zoom &bull; Right-drag to pan</span>
+            </div>
+            <div class="stage-tools">
+              <button class="btn btn-primary btn-small" id="btn-live-pc-stream">Live 3D Stream: Off</button>
+              <button class="btn btn-secondary btn-small" id="btn-live-pc">Capture Frame</button>
+              <button class="btn btn-secondary btn-small" id="btn-dl-ply">Download Live .PLY</button>
+              <button class="btn btn-ghost btn-small" id="btn-pc-spin">Auto-Spin: Off</button>
+              <button class="btn btn-ghost btn-small" id="btn-pc-reset">Reset View</button>
+            </div>
+          </div>
+          <div class="viewer-wrap">
+            <canvas id="canvas-3d" width="900" height="540"></canvas>
+            <div class="viewer-hud mono" id="viewer-hud">Click "Capture Live 3D Cloud" or load a saved scan &rarr;</div>
+          </div>
+          <div class="viewer-footer">
+            <label class="inline-field">
+              <span>Point Size: <strong class="mono" id="val-ptsize">2.2</strong></span>
+              <input type="range" id="rng-ptsize" min="1" max="5" step="0.2" value="2.2" />
+            </label>
+            <label class="inline-field">
+              <span>Live Cloud Max Depth: <strong class="mono" id="val-pc-max">2000 mm</strong></span>
+              <input type="range" id="rng-pc-max" min="500" max="4000" step="100" value="2000" />
+            </label>
+          </div>
+        </div>
+
+        <aside class="sidebar">
+          <!-- Full Poisson 3D Object Scanner -->
+          <div class="card">
+            <div class="card-header">
+              <h2>3D Scanner &rarr; STL / OBJ / PLY</h2>
+              <span class="badge">Open3D Poisson</span>
+            </div>
+            <div class="controls-stack">
+              <div class="mini-preview">
+                <img id="img-scan-preview" alt="Depth scan target preview" />
+              </div>
+              <label class="ctrl-row">
+                <span>Model Name</span>
+                <input type="text" id="inp-scan-name" value="oak_scan_01" />
+              </label>
+              <div class="two-col">
+                <label class="ctrl-row">
+                  <span>Min Dist (mm)</span>
+                  <input type="number" id="inp-scan-min" value="250" min="150" max="3000" step="50" />
+                </label>
+                <label class="ctrl-row">
+                  <span>Max Dist (mm)</span>
+                  <input type="number" id="inp-scan-max" value="1200" min="300" max="5000" step="50" />
+                </label>
+              </div>
+              <label class="ctrl-row">
+                <span>Multi-Frame Averaging: <strong class="mono" id="val-scan-frames">12</strong></span>
+                <input type="range" id="rng-scan-frames" min="4" max="24" value="12" />
+              </label>
+              <button class="btn btn-primary" id="btn-start-scan">Start Watertight 3D Scan</button>
+              <div class="scan-progress hidden" id="scan-progress">
+                <div class="progress-bar"><div class="progress-fill" id="scan-progress-fill"></div></div>
+                <div class="small muted" id="scan-progress-text">Preparing...</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Saved Scans Gallery -->
+          <div class="card">
+            <div class="card-header">
+              <h2>Saved 3D Scans</h2>
+              <button class="btn btn-ghost btn-small" id="btn-refresh-scans">Refresh</button>
+            </div>
+            <div class="scan-list" id="scan-list">
+              <div class="empty-note">Loading scan_output/...</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ================================================================
+         TAB 5: HARDWARE TELEMETRY & FACTORY CALIBRATION
+         ================================================================ -->
+    <section class="tab-panel" id="tab-telemetry">
+      <div class="telemetry-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2>Myriad X VPU Thermals &amp; Load</h2>
+            <span class="badge mono" id="tel-uptime">Uptime --s</span>
+          </div>
+          <div class="kpi-row">
+            <div class="kpi">
+              <span class="kpi-label">Avg Chip Temp</span>
+              <span class="kpi-val mono" id="kpi-temp-avg">-- &deg;C</span>
+              <span class="kpi-sub mono" id="kpi-temp-sub">CSS -- / MSS -- / UPA -- / DSS --</span>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">LeonCSS CPU</span>
+              <span class="kpi-val mono" id="kpi-cpu-css">--%</span>
+              <div class="meter"><div class="meter-fill" id="bar-cpu-css"></div></div>
+            </div>
+            <div class="kpi">
+              <span class="kpi-label">LeonMSS CPU</span>
+              <span class="kpi-val mono" id="kpi-cpu-mss">--%</span>
+              <div class="meter"><div class="meter-fill" id="bar-cpu-mss"></div></div>
+            </div>
+          </div>
+          <div class="sparkline-wrap">
+            <div class="small muted">Chip Temperature History (&deg;C)</div>
+            <canvas id="canvas-temp" width="520" height="110"></canvas>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>VPU Memory &amp; Pipeline Throughput</h2>
+            <span class="badge mono" id="tel-mxid">MxID --</span>
+          </div>
+          <div class="mem-bars">
+            <div class="mem-row">
+              <div class="mem-head"><span>DDR Memory</span><span class="mono" id="txt-ddr">-- / -- MB</span></div>
+              <div class="meter"><div class="meter-fill cyan" id="bar-ddr"></div></div>
+            </div>
+            <div class="mem-row">
+              <div class="mem-head"><span>CMX Neural SRAM</span><span class="mono" id="txt-cmx">-- / -- MB</span></div>
+              <div class="meter"><div class="meter-fill amber" id="bar-cmx"></div></div>
+            </div>
+            <div class="mem-row">
+              <div class="mem-head"><span>LeonCSS Heap</span><span class="mono" id="txt-css-mem">-- / -- MB</span></div>
+              <div class="meter"><div class="meter-fill" id="bar-css-mem"></div></div>
+            </div>
+            <div class="mem-row">
+              <div class="mem-head"><span>LeonMSS Heap</span><span class="mono" id="txt-mss-mem">-- / -- MB</span></div>
+              <div class="meter"><div class="meter-fill" id="bar-mss-mem"></div></div>
+            </div>
+          </div>
+          <div class="fps-grid mono" id="fps-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Connected Camera Sensors</h2>
+            <span class="badge">OAK-D-LITE</span>
+          </div>
+          <div id="sensor-table" class="info-list">Loading...</div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>Factory EEPROM Calibration</h2>
+            <span class="badge mono" id="cal-baseline">Baseline -- cm</span>
+          </div>
+          <div id="calib-details" class="info-list">Loading...</div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
