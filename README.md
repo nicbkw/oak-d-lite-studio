@@ -110,3 +110,9 @@ PYTHONPATH=. .venv/bin/pytest -v -s tests/test_oak.py
 │   └── test_oak.py              # Physical OAK-D Lite hardware verification test
 └── requirements.txt
 ```
+
+---
+
+## 6. License
+
+Released under the [MIT License](LICENSE).
