@@ -19,7 +19,13 @@ import cv2
 import numpy as np
 
 import oak_device
-from oak_worker import FRAME_SPECS, worker_main
+from oak_worker import (
+    AI_MODEL_PRESETS,
+    DEFAULT_AI_MODEL,
+    FRAME_SPECS,
+    validate_model_spec,
+    worker_main,
+)
 
 
 COLORMAPS = {
@@ -44,7 +50,12 @@ _PALETTE = [
 
 
 class OakLiteManager:
-    def __init__(self, scan_output_dir: str = "scan_output", snapshot_dir: str = "snapshots"):
+    def __init__(
+        self,
+        scan_output_dir: str = "scan_output",
+        snapshot_dir: str = "snapshots",
+        ai_model: str = DEFAULT_AI_MODEL,
+    ):
         self.scan_output_dir = scan_output_dir
         self.snapshot_dir = snapshot_dir
         os.makedirs(self.scan_output_dir, exist_ok=True)
@@ -79,6 +90,13 @@ class OakLiteManager:
         self.calibration: Dict[str, Any] = {}
         self.intrinsics: Optional[np.ndarray] = None
         self.class_names: List[str] = []
+        self.ai_model: str = (ai_model or DEFAULT_AI_MODEL).strip()
+        self.active_model_meta: Dict[str, Any] = {
+            "id": self.ai_model,
+            "source": "model_zoo",
+            "input_size": None,
+            "class_count": 0,
+        }
 
         # Live camera control state
         self.camera_control_state: Dict[str, Any] = {
@@ -228,6 +246,7 @@ class OakLiteManager:
 
         with self._lock:
             isp_copy = dict(self.camera_control_state)
+            model_spec = self.ai_model
             self._frame_seq = {k: 0 for k in FRAME_SPECS}
             self._last_seen_rgb_seq = 0
             self._fps = {"rgb": 0.0, "depth": 0.0, "det": 0.0, "edge": 0.0, "ft": 0.0}
@@ -246,6 +265,8 @@ class OakLiteManager:
                 self._worker_event_q,
                 self._worker_stop_ev,
                 isp_copy,
+                os.getpid(),
+                model_spec,
             ),
             name="oak-worker",
             daemon=True,
@@ -301,10 +322,17 @@ class OakLiteManager:
                     intr = payload.get("intrinsics")
                     self.intrinsics = np.array(intr, dtype=np.float64) if intr is not None else None
                     self.class_names = payload.get("class_names", [])
-                    ver = payload.get("depthai_version", "")
+                    model_meta = payload.get("ai_model") or {}
+                    self.active_model_meta = {
+                        "id": model_meta.get("id", self.ai_model),
+                        "source": model_meta.get("source", "model_zoo"),
+                        "input_size": model_meta.get("input_size"),
+                        "class_count": model_meta.get("class_count", len(self.class_names)),
+                    }
+                    ver = self.diagnostics.get("depthai_version", "")
                     self.state = "streaming"
                     self.error_message = None
-                    self.status_message = f"OAK-D Lite Live (DepthAI {ver})"
+                    self.status_message = f"OAK-D Lite Live ({self.active_model_meta['id']}, DepthAI {ver})"
                     self._last_frame_progress_at = now
 
             elif etype == "heartbeat":
@@ -367,15 +395,26 @@ class OakLiteManager:
         while not self._stop_event.is_set():
             self._reconnect_event.clear()
 
-            # 1. Check physical USB presence first
-            if not oak_device.is_device_attached(timeout_sec=1.5):
+            # 1. Check physical USB presence & /dev/bus/usb device node accessibility
+            usb_status = oak_device.check_usb_device_status()
+            if usb_status["status"] == "not_found":
+                if not oak_device.is_device_attached(timeout_sec=1.5):
+                    with self._lock:
+                        self.state = "waiting_for_device"
+                        self.status_message = "OAK-D Lite disconnected — waiting for USB connection..."
+                        self.error_message = None
+                        self._fps = {"rgb": 0.0, "depth": 0.0, "det": 0.0, "edge": 0.0, "ft": 0.0}
+                    self._reconnect_event.wait(timeout=1.5)
+                    continue
+                usb_status = oak_device.check_usb_device_status()
+
+            if usb_status["status"] in ("missing_node", "permission_denied"):
                 with self._lock:
-                    self.state = "waiting_for_device"
-                    self.status_message = "OAK-D Lite disconnected — waiting for USB connection..."
-                    self.error_message = None
+                    self.state = "error"
+                    self.error_message = usb_status["message"]
+                    self.status_message = usb_status["message"]
                     self._fps = {"rgb": 0.0, "depth": 0.0, "det": 0.0, "edge": 0.0, "ft": 0.0}
-                # Wait until attached or stopped
-                self._reconnect_event.wait(timeout=1.5)
+                self._reconnect_event.wait(timeout=2.0)
                 continue
 
             # 2. Spawn fresh isolated worker process (clean libusb!)
@@ -455,6 +494,37 @@ class OakLiteManager:
     # ------------------------------------------------------------------
     # Status, Calibration, Settings & Live ISP Control
     # ------------------------------------------------------------------
+    def get_model_info(self) -> Dict[str, Any]:
+        with self._lock:
+            preset = next((p for p in AI_MODEL_PRESETS if p["id"] == self.ai_model), None)
+            display_name = preset["name"] if preset else os.path.basename(self.ai_model)
+            return {
+                "model": self.ai_model,
+                "display_name": display_name,
+                "source": self.active_model_meta.get("source", "model_zoo"),
+                "input_size": self.active_model_meta.get("input_size")
+                or (preset["input_size"] if preset else None),
+                "class_count": len(self.class_names),
+                "switching": self.state in ("booting", "reconnecting"),
+                "presets": list(AI_MODEL_PRESETS),
+            }
+
+    def set_ai_model(self, model_spec: str) -> Dict[str, Any]:
+        """Switch the active Spatial AI model and trigger an isolated worker reload."""
+        validated = validate_model_spec(model_spec)
+        with self._lock:
+            changed = validated != self.ai_model
+            self.ai_model = validated
+            if changed:
+                self.state = "reconnecting"
+                self.status_message = f"Switching Spatial AI model to {validated}..."
+                self.error_message = None
+                self.reconnect_count += 1
+                self._detections = []
+        if changed:
+            self._reconnect_event.set()
+        return {**self.get_model_info(), "changed": changed}
+
     def get_status(self) -> Dict[str, Any]:
         with self._lock:
             min_conf = float(self.settings.get("ai_confidence", 0.45))
@@ -474,16 +544,20 @@ class OakLiteManager:
                 "settings": dict(self.settings),
                 "camera_control": dict(self.camera_control_state),
                 "scan_job": dict(self.scan_job),
+                "ai_model": self.get_model_info(),
             }
 
     def get_calibration(self) -> Dict[str, Any]:
         with self._lock:
             ver = self.diagnostics.get("depthai_version", "3.x")
+            minfo = self.get_model_info()
+            cls_str = f"{minfo['class_count']} classes, " if minfo["class_count"] else ""
             return {
                 "diagnostics": self.diagnostics,
                 "calibration": self.calibration,
                 "num_ai_classes": len(self.class_names),
-                "ai_model": f"YOLOv6-Nano (COCO 80 classes, DepthAI {ver} Myriad X)",
+                "ai_model": f"{minfo['display_name']} ({minfo['model']} — {cls_str}DepthAI {ver} Myriad X)",
+                "ai_model_info": minfo,
             }
 
     def update_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:

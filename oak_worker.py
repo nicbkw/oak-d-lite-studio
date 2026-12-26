@@ -4,15 +4,147 @@ Always launched via multiprocessing 'spawn' context so libusb is 100% fresh
 after every disconnect, USB re-enumeration, or reconnect!
 """
 
+import ctypes
+import os
+import signal
+import sys
 import time
 import traceback
 from collections import deque
 from multiprocessing import shared_memory
-from typing import Dict, Any
+from typing import Any, Dict, Optional
 
 import numpy as np
 
 import oak_device
+
+PR_SET_PDEATHSIG = 1
+
+DEFAULT_AI_MODEL = "yolov6-nano"
+
+AI_MODEL_PRESETS = [
+    {
+        "id": "yolov6-nano",
+        "name": "YOLOv6 Nano",
+        "description": "General object detection (80 COCO classes, fast default)",
+        "input_size": "512x384",
+    },
+    {
+        "id": "yolov10-nano",
+        "name": "YOLOv10 Nano",
+        "description": "NMS-free general object detection (80 COCO classes)",
+        "input_size": "512x288",
+    },
+    {
+        "id": "mobilenet-ssd",
+        "name": "MobileNet-SSD",
+        "description": "Ultra-lightweight classic detector (20 Pascal VOC classes)",
+        "input_size": "300x300",
+    },
+    {
+        "id": "ppe-detection",
+        "name": "PPE Safety Gear",
+        "description": "Hardhats, vests, masks & safety equipment (YOLOv8 Nano)",
+        "input_size": "640x640",
+    },
+    {
+        "id": "license-plate-detection",
+        "name": "License Plate Detection",
+        "description": "Vehicle license plates (YOLOv8)",
+        "input_size": "640x640",
+    },
+    {
+        "id": "qrdet",
+        "name": "QR Code Detection",
+        "description": "Fast QR code bounding box detector",
+        "input_size": "512x288",
+    },
+]
+
+
+def is_local_model_spec(model_spec: str) -> bool:
+    """Return True if model_spec looks like a local filesystem path rather than a Zoo slug."""
+    spec = (model_spec or "").strip()
+    if not spec:
+        return False
+    return (
+        spec.startswith(("/", "./", "../", "~"))
+        or spec.endswith((".tar.xz", ".tar.gz", ".blob", ".zip"))
+        or os.path.isfile(os.path.expanduser(spec))
+    )
+
+
+def validate_model_spec(model_spec: str) -> str:
+    """Validate and normalize a Luxonis Model Zoo slug or local NNArchive path."""
+    spec = (model_spec or "").strip()
+    if not spec:
+        raise ValueError("Model name or archive path cannot be empty.")
+    if is_local_model_spec(spec):
+        expanded = os.path.expanduser(spec)
+        if not os.path.isfile(expanded):
+            raise ValueError(f"Local model archive not found: {spec}")
+        return expanded
+    if any(ch.isspace() for ch in spec):
+        raise ValueError(f"Invalid model identifier (contains whitespace): {spec}")
+    return spec
+
+
+def _load_nn_archive(dai, model_spec: str):
+    """Load an RVC2 NNArchive from either a local path or the Luxonis Model Zoo."""
+    spec = validate_model_spec(model_spec)
+    if os.path.isfile(spec):
+        nn_archive = dai.NNArchive(spec)
+        source_type = "local_archive"
+    else:
+        model_desc = dai.NNModelDescription(spec, platform="RVC2")
+        model_path = dai.getModelFromZoo(model_desc, useCached=True, progressFormat="none")
+        nn_archive = dai.NNArchive(str(model_path))
+        source_type = "model_zoo"
+
+    input_size = None
+    try:
+        sz = nn_archive.getInputSize()
+        if sz:
+            input_size = f"{sz[0]}x{sz[1]}"
+    except Exception:
+        pass
+
+    return nn_archive, source_type, input_size
+
+
+def _install_parent_death_guard(expected_ppid: Optional[int], stop_ev) -> int:
+    """
+    Ensure this worker subprocess terminates automatically if its parent exits
+    abruptly (e.g. SIGKILL or closed terminal), preventing orphaned workers from
+    holding the OAK-D Lite USB handle.
+    """
+    target_ppid = int(expected_ppid) if expected_ppid else os.getppid()
+
+    def _on_term(_signum, _frame):
+        try:
+            stop_ev.set()
+        except Exception:
+            pass
+        raise SystemExit(0)
+
+    try:
+        signal.signal(signal.SIGTERM, _on_term)
+    except Exception:
+        pass
+
+    if sys.platform.startswith("linux"):
+        try:
+            libc = ctypes.CDLL("libc.so.6", use_errno=True)
+            libc.prctl(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0)
+        except Exception:
+            pass
+
+    # Close the race where the parent already died before prctl() was registered
+    if os.getppid() != target_ppid:
+        stop_ev.set()
+        raise SystemExit(0)
+
+    return target_ppid
 
 
 FRAME_SPECS = {
@@ -106,7 +238,16 @@ def _apply_camera_control(dai, qCtrl, params: Dict[str, Any], state: Dict[str, A
     return dict(state)
 
 
-def worker_main(shm_names: Dict[str, str], shm_lock, cmd_q, event_q, stop_ev, initial_isp: Dict[str, Any]):
+def worker_main(
+    shm_names: Dict[str, str],
+    shm_lock,
+    cmd_q,
+    event_q,
+    stop_ev,
+    initial_isp: Dict[str, Any],
+    parent_pid: Optional[int] = None,
+    ai_model: str = DEFAULT_AI_MODEL,
+):
     """
     Entry point for the spawned OAK-D Lite worker process.
     Crucial: depthai is ONLY imported AFTER oak_device.boot_device() completes,
@@ -116,6 +257,8 @@ def worker_main(shm_names: Dict[str, str], shm_lock, cmd_q, event_q, stop_ev, in
     shm_arrays = {}
 
     try:
+        expected_ppid = _install_parent_death_guard(parent_pid, stop_ev)
+
         # Attach to parent-allocated shared memory buffers
         for key, (shape, dtype) in FRAME_SPECS.items():
             s = shared_memory.SharedMemory(name=shm_names[key])
@@ -128,18 +271,29 @@ def worker_main(shm_names: Dict[str, str], shm_lock, cmd_q, event_q, stop_ev, in
             {"state": "booting", "message": "Booting OAK-D Lite into USB High-Speed mode..."},
         )
 
-        if not oak_device.is_device_attached(timeout_sec=3.0):
+        usb_status = oak_device.check_usb_device_status()
+        if usb_status["status"] == "not_found":
+            if not oak_device.is_device_attached(timeout_sec=3.0):
+                _send_event(
+                    event_q,
+                    "state",
+                    {"state": "waiting_for_device", "message": usb_status["message"]},
+                )
+                return
+            usb_status = oak_device.check_usb_device_status()
+
+        if usb_status["status"] in ("missing_node", "permission_denied"):
             _send_event(
                 event_q,
-                "state",
-                {"state": "waiting_for_device", "message": "OAK-D Lite not detected on USB. Plug in to auto-start."},
+                "error",
+                {"error": usb_status["message"]},
             )
             return
 
         if not oak_device.boot_device(timeout_sec=35):
             raise RuntimeError("Could not boot OAK-D Lite over USB.")
 
-        if stop_ev.is_set():
+        if stop_ev.is_set() or os.getppid() != expected_ppid:
             return
 
         # Lazy import depthai AFTER boot so libusb context is 100% clean
@@ -147,15 +301,14 @@ def worker_main(shm_names: Dict[str, str], shm_lock, cmd_q, event_q, stop_ev, in
 
         dev_info = oak_device.get_booted_device_info(timeout_sec=12)
 
+        model_spec = (ai_model or DEFAULT_AI_MODEL).strip()
         _send_event(
             event_q,
             "state",
-            {"state": "booting", "message": f"DepthAI {dai.__version__}: loading YOLOv6-Nano & starting VPU pipeline..."},
+            {"state": "booting", "message": f"DepthAI {dai.__version__}: loading {model_spec} & starting VPU pipeline..."},
         )
 
-        model_desc = dai.NNModelDescription("yolov6-nano", platform="RVC2")
-        model_path = dai.getModelFromZoo(model_desc)
-        nn_archive = dai.NNArchive(str(model_path))
+        nn_archive, model_source, model_input_size = _load_nn_archive(dai, model_spec)
 
         isp_state = dict(initial_isp)
 
@@ -230,7 +383,7 @@ def worker_main(shm_names: Dict[str, str], shm_lock, cmd_q, event_q, stop_ev, in
                 camLeft.requestFullResolutionOutput().link(stereo.left)
                 camRight.requestFullResolutionOutput().link(stereo.right)
 
-                # On-chip Spatial AI Detection (YOLOv6-Nano 80 COCO classes)
+                # On-chip Spatial AI Detection
                 spatial = pipeline.create(dai.node.SpatialDetectionNetwork).build(
                     camRgb, stereo, nn_archive, fps=fps_target
                 )
@@ -276,6 +429,12 @@ def worker_main(shm_names: Dict[str, str], shm_lock, cmd_q, event_q, stop_ev, in
                         "intrinsics": K_rgb.tolist(),
                         "class_names": class_names,
                         "depthai_version": dai.__version__,
+                        "ai_model": {
+                            "id": model_spec,
+                            "source": model_source,
+                            "input_size": model_input_size,
+                            "class_count": len(class_names),
+                        },
                     },
                 )
 
@@ -285,6 +444,8 @@ def worker_main(shm_names: Dict[str, str], shm_lock, cmd_q, event_q, stop_ev, in
                 last_frame_seen = time.time()
 
                 while not stop_ev.is_set() and pipeline.isRunning():
+                    if os.getppid() != expected_ppid:
+                        break
                     # Handle inbound commands (Camera ISP controls)
                     while not cmd_q.empty():
                         try:

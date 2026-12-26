@@ -1,31 +1,53 @@
 #!/usr/bin/env python3
 """
-Luxonis OAK-D Lite Interactive Web Control & Telemetry Server.
-Run with:
+Luxonis OAK-D Lite Interactive Web Control, Telemetry & Companion Bridge Server.
+
+Standalone local mode (serves bundled UI + API on one port):
     .venv/bin/python3 web_server.py --host 0.0.0.0 --port 8080
+
+For connecting a hosted static frontend (GitHub Pages / Cloudflare Pages / Netlify),
+prefer the dedicated companion bridge CLI:
+    .venv/bin/python3 oak_bridge.py --frontend-url https://your-hosted-ui.example.com --open
 """
 
-import os
-import sys
-import signal
-import atexit
 import argparse
+import atexit
+import hmac
 import math
+import os
+import signal
+import sys
 from datetime import datetime
-from flask import Flask, Response, jsonify, render_template, request, send_from_directory
+from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import urlencode, urlparse
 
-from oak_manager import OakLiteManager, COLORMAPS
+from flask import Flask, Response, jsonify, request, send_from_directory
+
+from oak_manager import COLORMAPS, OakLiteManager
+from oak_worker import DEFAULT_AI_MODEL
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
 SCAN_DIR = os.path.join(BASE_DIR, "scan_output")
 SNAP_DIR = os.path.join(BASE_DIR, "snapshots")
 
+BRIDGE_SERVICE_NAME = "oak-d-lite-bridge"
+BRIDGE_VERSION = "1.0.0"
+
 app = Flask(
     __name__,
-    template_folder=os.path.join(BASE_DIR, "templates"),
-    static_folder=os.path.join(BASE_DIR, "static"),
+    static_folder=FRONTEND_DIR,
+    static_url_path="/static",
 )
 manager = OakLiteManager(scan_output_dir=SCAN_DIR, snapshot_dir=SNAP_DIR)
+
+bridge_config: Dict[str, Any] = {
+    "mode": "standalone",
+    "token": None,
+    "allow_origins": [],
+    "serve_ui": True,
+    "frontend_url": None,
+}
 
 VALID_FEEDS = {
     "spatial_ai",
@@ -43,9 +65,223 @@ VALID_FEEDS = {
 }
 
 
+def extract_origin(url: str) -> Optional[str]:
+    """Extract normalized scheme://host[:port] origin from a URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    if raw == "*":
+        return "*"
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+
+
+def is_loopback_origin(origin: str) -> bool:
+    """Return True if origin is http(s) on localhost, 127.0.0.1, ::1, or Crostini *.linux.test."""
+    parsed = urlparse(origin or "")
+    host = (parsed.hostname or "").lower()
+    return parsed.scheme in ("http", "https") and (
+        host in ("localhost", "127.0.0.1", "::1") or host.endswith(".linux.test")
+    )
+
+
+def normalize_allow_origins(origins: Optional[Iterable[str]]) -> List[str]:
+    normalized: List[str] = []
+    for item in origins or []:
+        for part in str(item).split(","):
+            origin = extract_origin(part)
+            if origin and origin not in normalized:
+                normalized.append(origin)
+    return normalized
+
+
+def configure_bridge(
+    *,
+    mode: str = "standalone",
+    token: Optional[str] = None,
+    allow_origins: Optional[Iterable[str]] = None,
+    serve_ui: bool = True,
+    frontend_url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Update runtime bridge security, CORS, and UI serving settings."""
+    origins = normalize_allow_origins(allow_origins)
+    if frontend_url:
+        fe_origin = extract_origin(frontend_url)
+        if fe_origin and fe_origin not in origins:
+            origins.append(fe_origin)
+
+    bridge_config["mode"] = mode
+    bridge_config["token"] = (token or "").strip() or None
+    bridge_config["allow_origins"] = origins
+    bridge_config["serve_ui"] = bool(serve_ui)
+    bridge_config["frontend_url"] = (frontend_url or "").strip() or None
+    return dict(bridge_config)
+
+
+def build_launch_url(
+    frontend_url: str, bridge_url: str, token: Optional[str] = None
+) -> str:
+    """
+    Construct a click-to-open hosted frontend URL using a URL hash fragment (#)
+    so the pairing token is never transmitted to the static hosting server.
+    """
+    base = frontend_url.split("#", 1)[0]
+    params = {"bridge": bridge_url.rstrip("/")}
+    if token:
+        params["token"] = token
+    return f"{base}#{urlencode(params)}"
+
+
+def is_origin_allowed(origin: Optional[str]) -> bool:
+    if not origin:
+        return False
+    allowed = bridge_config.get("allow_origins") or []
+    if "*" in allowed:
+        return True
+    if is_loopback_origin(origin):
+        return True
+    if origin in allowed:
+        return True
+    # When a pairing token is active and no explicit origin allowlist was set,
+    # permit CORS from any hosted frontend origin because every sensitive route
+    # requires the secret pairing token.
+    if not allowed and bridge_config.get("token"):
+        return True
+    return False
+
+
+def _extract_request_token() -> Optional[str]:
+    header_tok = request.headers.get("X-Bridge-Token")
+    if header_tok:
+        return header_tok.strip()
+    auth = request.headers.get("Authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    query_tok = request.args.get("token")
+    if query_tok:
+        return query_tok.strip()
+    return None
+
+
+def _is_request_authenticated() -> bool:
+    expected = bridge_config.get("token")
+    if not expected:
+        return True
+    provided = _extract_request_token()
+    if not provided:
+        return False
+    return hmac.compare_digest(provided, expected)
+
+
+def _is_protected_path(path: str) -> bool:
+    if path == "/api/health":
+        return False
+    return (
+        path.startswith("/api/")
+        or path.startswith("/stream/")
+        or path.startswith("/downloads/")
+    )
+
+
+@app.before_request
+def _bridge_before_request():
+    origin = request.headers.get("Origin")
+
+    # Handle CORS & Chrome Private Network Access (PNA) preflight requests
+    if request.method == "OPTIONS":
+        if origin and not is_origin_allowed(origin):
+            return jsonify({"ok": False, "error": "Origin not allowed"}), 403
+        return Response("", status=204)
+
+    # Reject disallowed cross-origin API calls early
+    if origin and _is_protected_path(request.path) and not is_origin_allowed(origin):
+        return jsonify({"ok": False, "error": "Origin not allowed"}), 403
+
+    # Enforce pairing token on all protected endpoints when enabled
+    if _is_protected_path(request.path) and not _is_request_authenticated():
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": "Unauthorized: valid bridge pairing token required",
+                    "auth_required": True,
+                }
+            ),
+            401,
+        )
+
+
+@app.after_request
+def _bridge_after_request(response: Response) -> Response:
+    origin = request.headers.get("Origin")
+    if origin and is_origin_allowed(origin):
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+        response.headers["Access-Control-Allow-Headers"] = (
+            "Content-Type, Authorization, X-Bridge-Token"
+        )
+        response.headers["Access-Control-Expose-Headers"] = (
+            "X-Point-Count, Content-Disposition"
+        )
+        response.headers["Access-Control-Max-Age"] = "600"
+        response.headers["Access-Control-Allow-Private-Network"] = "true"
+
+    if request.path.startswith("/stream/") or request.path.startswith("/downloads/"):
+        response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+
+    if request.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+
+    return response
+
+
 @app.route("/")
 def index():
-    return render_template("index.html", colormaps=list(COLORMAPS.keys()))
+    if bridge_config.get("serve_ui", True):
+        return send_from_directory(FRONTEND_DIR, "index.html")
+    return jsonify(
+        {
+            "ok": True,
+            "service": BRIDGE_SERVICE_NAME,
+            "version": BRIDGE_VERSION,
+            "mode": bridge_config["mode"],
+            "auth_required": bool(bridge_config.get("token")),
+            "frontend_url": bridge_config.get("frontend_url"),
+            "health_endpoint": "/api/health",
+        }
+    )
+
+
+@app.route("/app.js")
+def frontend_js():
+    if not bridge_config.get("serve_ui", True):
+        return jsonify({"error": "UI disabled in API-only bridge mode"}), 404
+    return send_from_directory(FRONTEND_DIR, "app.js")
+
+
+@app.route("/style.css")
+def frontend_css():
+    if not bridge_config.get("serve_ui", True):
+        return jsonify({"error": "UI disabled in API-only bridge mode"}), 404
+    return send_from_directory(FRONTEND_DIR, "style.css")
+
+
+@app.route("/api/health")
+def api_health():
+    return jsonify(
+        {
+            "ok": True,
+            "service": BRIDGE_SERVICE_NAME,
+            "version": BRIDGE_VERSION,
+            "mode": bridge_config["mode"],
+            "auth_required": bool(bridge_config.get("token")),
+            "authenticated": _is_request_authenticated(),
+            "colormaps": list(COLORMAPS.keys()),
+        }
+    )
 
 
 @app.route("/stream/<feed>")
@@ -76,6 +312,19 @@ def api_settings():
         data = request.get_json(silent=True) or {}
         return jsonify(manager.update_settings(data))
     return jsonify(manager.get_status()["settings"])
+
+
+@app.route("/api/model", methods=["GET", "POST"])
+def api_model():
+    if request.method == "POST":
+        data = request.get_json(silent=True) or {}
+        model_spec = str(data.get("model", "")).strip()
+        try:
+            info = manager.set_ai_model(model_spec)
+            return jsonify({"ok": True, **info})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, **manager.get_model_info()})
 
 
 @app.route("/api/camera_control", methods=["POST"])
@@ -201,12 +450,8 @@ def api_reconnect():
     return jsonify({"ok": True, "message": "Reconnecting OAK-D Lite..."})
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Luxonis OAK-D Lite Web Showcase Server")
-    parser.add_argument("--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
-    args = parser.parse_args()
-
+def run_server(host: str, port: int):
+    """Start OakLiteManager, wire clean signal handlers, and run Flask."""
     atexit.register(manager.stop)
 
     def _handle_signal(signum, _frame):
@@ -215,20 +460,76 @@ def main():
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _handle_signal)
 
     manager.start()
-
-    print("=" * 64)
-    print("  Luxonis OAK-D Lite — Interactive Web Showcase & Control Server")
-    print("=" * 64)
-    print(f"  Listening on: http://{args.host}:{args.port}")
-    print(f"  Local URL:    http://localhost:{args.port}")
-    print("=" * 64)
-
     try:
-        app.run(host=args.host, port=args.port, threaded=True, use_reloader=False)
+        app.run(host=host, port=port, threaded=True, use_reloader=False)
     finally:
         manager.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Luxonis OAK-D Lite Interactive Web Showcase & Control Server"
+    )
+    parser.add_argument(
+        "--host", default="0.0.0.0", help="Bind host (default: 0.0.0.0)"
+    )
+    parser.add_argument(
+        "--port", type=int, default=8080, help="Bind port (default: 8080)"
+    )
+    parser.add_argument(
+        "--token",
+        default=os.environ.get("OAK_BRIDGE_TOKEN"),
+        help="Optional pairing token to require on API/stream routes",
+    )
+    parser.add_argument(
+        "--allow-origin",
+        action="append",
+        default=[],
+        help="Allowed cross-origin frontend URL/origin (repeatable or comma-separated)",
+    )
+    parser.add_argument(
+        "--model",
+        default=os.environ.get("OAK_AI_MODEL", DEFAULT_AI_MODEL),
+        help=f"Spatial AI model Zoo slug or local RVC2 NNArchive path (default: {DEFAULT_AI_MODEL})",
+    )
+    parser.add_argument(
+        "--api-only",
+        action="store_true",
+        help="Disable serving the local frontend UI at /",
+    )
+    args = parser.parse_args()
+
+    try:
+        manager.set_ai_model(args.model)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    env_origins = os.environ.get("OAK_BRIDGE_ALLOW_ORIGINS", "")
+    origins = list(args.allow_origin) + ([env_origins] if env_origins else [])
+    cfg = configure_bridge(
+        mode="bridge" if args.api_only else "standalone",
+        token=args.token,
+        allow_origins=origins,
+        serve_ui=not args.api_only,
+    )
+
+    print("=" * 68)
+    print("  Luxonis OAK-D Lite — Interactive Web Showcase & Control Server")
+    print("=" * 68)
+    print(f"  Listening on: http://{args.host}:{args.port}")
+    print(f"  Local URL:    http://localhost:{args.port}")
+    print(f"  AI Model:     {manager.ai_model}")
+    if cfg["token"]:
+        print(f"  Auth Token:   {cfg['token']}")
+    if cfg["allow_origins"]:
+        print(f"  CORS Origins: {', '.join(cfg['allow_origins'])}")
+    print("=" * 68)
+
+    run_server(args.host, args.port)
 
 
 if __name__ == "__main__":

@@ -100,10 +100,24 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(web_server, "manager", test_mgr)
     monkeypatch.setattr(web_server, "SCAN_DIR", str(tmp_path / "scans"))
     monkeypatch.setattr(web_server, "SNAP_DIR", str(tmp_path / "snapshots"))
+    web_server.configure_bridge(
+        mode="standalone",
+        token=None,
+        allow_origins=[],
+        serve_ui=True,
+        frontend_url=None,
+    )
     web_server.app.config["TESTING"] = True
     try:
         yield web_server.app.test_client(), test_mgr
     finally:
+        web_server.configure_bridge(
+            mode="standalone",
+            token=None,
+            allow_origins=[],
+            serve_ui=True,
+            frontend_url=None,
+        )
         test_mgr.stop()
 
 
@@ -357,3 +371,293 @@ def test_flask_api_endpoints(client):
     r_rec = c.post("/api/reconnect")
     assert r_rec.status_code == 200
     assert test_mgr.reconnect_count == 1
+
+
+def test_static_frontend_has_no_template_syntax(client):
+    c, _ = client
+
+    r_idx = c.get("/")
+    assert r_idx.status_code == 200
+    html = r_idx.data.decode("utf-8")
+    assert "{{" not in html
+    assert "{%" not in html
+    assert 'href="style.css"' in html
+    assert 'src="app.js"' in html
+
+    assert c.get("/style.css").status_code == 200
+    assert c.get("/app.js").status_code == 200
+    assert c.get("/static/app.js").status_code == 200
+
+    r_health = c.get("/api/health")
+    assert r_health.status_code == 200
+    h = r_health.get_json()
+    assert h["ok"] is True
+    assert h["service"] == "oak-d-lite-bridge"
+    assert h["auth_required"] is False
+    assert h["authenticated"] is True
+    assert set(h["colormaps"]) == set(COLORMAPS.keys())
+
+
+def test_companion_bridge_auth_cors_pna_and_launch_url(client):
+    c, test_mgr = client
+    _populate_synthetic_stream(test_mgr)
+
+    hosted_origin = "https://oak-studio.example.com"
+    hosted_url = f"{hosted_origin}/lite/"
+    secret = "test-pairing-token-12345"
+
+    web_server.configure_bridge(
+        mode="bridge",
+        token=secret,
+        allow_origins=[],
+        serve_ui=False,
+        frontend_url=hosted_url,
+    )
+
+    # Launch URL uses hash fragment so token is never sent to static host
+    launch = web_server.build_launch_url(hosted_url, "http://127.0.0.1:8765/", secret)
+    assert launch.startswith(f"{hosted_url}#")
+    assert "?" not in launch.split("#", 1)[0]
+    assert "bridge=http%3A%2F%2F127.0.0.1%3A8765" in launch
+    assert f"token={secret}" in launch
+
+    # API-only bridge root returns JSON metadata, not HTML UI
+    r_root = c.get("/")
+    assert r_root.status_code == 200
+    assert r_root.get_json()["service"] == "oak-d-lite-bridge"
+    assert r_root.get_json()["auth_required"] is True
+    assert c.get("/app.js").status_code == 404
+
+    # Health endpoint is public and reports authentication state
+    r_health_noauth = c.get("/api/health", headers={"Origin": hosted_origin})
+    assert r_health_noauth.status_code == 200
+    assert r_health_noauth.headers["Access-Control-Allow-Origin"] == hosted_origin
+    assert r_health_noauth.headers["Access-Control-Allow-Private-Network"] == "true"
+    assert r_health_noauth.get_json()["auth_required"] is True
+    assert r_health_noauth.get_json()["authenticated"] is False
+
+    r_health_auth = c.get(
+        "/api/health",
+        headers={"Origin": hosted_origin, "X-Bridge-Token": secret},
+    )
+    assert r_health_auth.status_code == 200
+    assert r_health_auth.get_json()["authenticated"] is True
+
+    # CORS + Chrome Private Network Access preflight
+    r_opt = c.options(
+        "/api/status",
+        headers={
+            "Origin": hosted_origin,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "X-Bridge-Token",
+            "Access-Control-Request-Private-Network": "true",
+        },
+    )
+    assert r_opt.status_code == 204
+    assert r_opt.headers["Access-Control-Allow-Origin"] == hosted_origin
+    assert r_opt.headers["Access-Control-Allow-Private-Network"] == "true"
+    assert "X-Bridge-Token" in r_opt.headers["Access-Control-Allow-Headers"]
+
+    # Disallowed origin is rejected with 403 and no ACAO header
+    r_evil_opt = c.options(
+        "/api/status",
+        headers={"Origin": "https://evil.example"},
+    )
+    assert r_evil_opt.status_code == 403
+    assert "Access-Control-Allow-Origin" not in r_evil_opt.headers
+
+    r_evil_get = c.get(
+        "/api/status",
+        headers={"Origin": "https://evil.example", "X-Bridge-Token": secret},
+    )
+    assert r_evil_get.status_code == 403
+
+    # Missing or wrong token returns 401 (with CORS header so hosted UI can prompt)
+    r_unauth = c.get("/api/status", headers={"Origin": hosted_origin})
+    assert r_unauth.status_code == 401
+    assert r_unauth.headers["Access-Control-Allow-Origin"] == hosted_origin
+
+    r_wrong = c.get(
+        "/api/status",
+        headers={"Origin": hosted_origin, "X-Bridge-Token": "wrong-token"},
+    )
+    assert r_wrong.status_code == 401
+
+    # Valid token works via X-Bridge-Token, Authorization: Bearer, and ?token=
+    assert (
+        c.get(
+            "/api/status",
+            headers={"Origin": hosted_origin, "X-Bridge-Token": secret},
+        ).status_code
+        == 200
+    )
+    assert (
+        c.get(
+            "/api/status",
+            headers={"Origin": hosted_origin, "Authorization": f"Bearer {secret}"},
+        ).status_code
+        == 200
+    )
+
+    # Stream endpoint requires token and sets CORP: cross-origin for <img> tags
+    assert c.get("/stream/rgb?fps=15").status_code == 401
+    with c.get(f"/stream/rgb?fps=15&token={secret}", buffered=False) as resp:
+        assert resp.status_code == 200
+        assert resp.headers["Cross-Origin-Resource-Policy"] == "cross-origin"
+        chunk = next(resp.response)
+        assert b"Content-Type: image/jpeg" in chunk
+
+    # Loopback and ChromeOS Crostini *.linux.test origins are always allowed
+    for local_origin in ("http://localhost:5173", "http://penguin.linux.test:5173"):
+        r_local = c.get(
+            "/api/status",
+            headers={"Origin": local_origin, "X-Bridge-Token": secret},
+        )
+        assert r_local.status_code == 200
+        assert r_local.headers["Access-Control-Allow-Origin"] == local_origin
+
+
+def test_companion_bridge_open_cors_when_token_active_without_allowlist(client):
+    c, _ = client
+    secret = "any-hosted-origin-token"
+    web_server.configure_bridge(
+        mode="bridge",
+        token=secret,
+        allow_origins=[],
+        serve_ui=False,
+        frontend_url=None,
+    )
+
+    any_origin = "https://custom-deploy.pages.dev"
+    assert (
+        c.options("/api/status", headers={"Origin": any_origin}).status_code == 204
+    )
+    assert (
+        c.get("/api/status", headers={"Origin": any_origin}).status_code == 401
+    )
+    r_ok = c.get(
+        "/api/status",
+        headers={"Origin": any_origin, "X-Bridge-Token": secret},
+    )
+    assert r_ok.status_code == 200
+    assert r_ok.headers["Access-Control-Allow-Origin"] == any_origin
+
+
+def test_usb_device_node_diagnostics(tmp_path):
+    import oak_device
+
+    lsusb_unbooted = (
+        "Bus 001 Device 010: ID 03e7:2485 Intel Movidius MyriadX\n"
+        "Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub\n"
+    )
+    lsusb_booted = "Bus 001 Device 011: ID 03e7:f63b Intel Movidius VSC\n"
+
+    usb_root = tmp_path / "usb"
+    (usb_root / "001").mkdir(parents=True)
+
+    # 1. No Movidius device
+    st_none = oak_device.check_usb_device_status(
+        lsusb_output="Bus 001 Device 001: ID 1d6b:0002 Linux Foundation 2.0 root hub\n",
+        dev_usb_root=str(usb_root),
+    )
+    assert st_none["status"] == "not_found"
+    assert st_none["attached"] is False
+
+    # 2. Seen in lsusb, but /dev/bus/usb/001/010 is missing (Crostini dropped node)
+    st_missing = oak_device.check_usb_device_status(
+        lsusb_output=lsusb_unbooted,
+        dev_usb_root=str(usb_root),
+    )
+    assert st_missing["status"] == "missing_node"
+    assert st_missing["attached"] is True
+    assert st_missing["booted"] is False
+    assert "001/010" in st_missing["message"]
+
+    # 3. Node exists and is accessible (booted)
+    dev_node = usb_root / "001" / "011"
+    dev_node.write_bytes(b"")
+    os.chmod(dev_node, 0o660)
+    st_ready = oak_device.check_usb_device_status(
+        lsusb_output=lsusb_booted,
+        dev_usb_root=str(usb_root),
+    )
+    assert st_ready["status"] == "ready"
+    assert st_ready["booted"] is True
+
+    # 4. Node exists but lacks R/W permission
+    os.chmod(dev_node, 0o000)
+    try:
+        st_perm = oak_device.check_usb_device_status(
+            lsusb_output=lsusb_booted,
+            dev_usb_root=str(usb_root),
+        )
+        assert st_perm["status"] == "permission_denied"
+    finally:
+        os.chmod(dev_node, 0o660)
+
+
+def test_worker_parent_death_guard_exits_if_orphaned():
+    import signal
+    import threading
+    import oak_worker
+
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    stop_ev = threading.Event()
+    try:
+        # Passing a non-matching parent PID simulates already being orphaned
+        with pytest.raises(SystemExit):
+            oak_worker._install_parent_death_guard(
+                expected_ppid=999999999, stop_ev=stop_ev
+            )
+        assert stop_ev.is_set()
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+
+
+def test_ai_model_switcher_api_and_validation(client, tmp_path):
+    c, test_mgr = client
+
+    # Default model info
+    r_get = c.get("/api/model")
+    assert r_get.status_code == 200
+    info = r_get.get_json()
+    assert info["ok"] is True
+    assert info["model"] == "yolov6-nano"
+    preset_ids = [p["id"] for p in info["presets"]]
+    assert "yolov6-nano" in preset_ids
+    assert "yolov10-nano" in preset_ids
+    assert "mobilenet-ssd" in preset_ids
+
+    # Switch to another Luxonis Model Zoo preset
+    r_set = c.post("/api/model", json={"model": "yolov10-nano"})
+    assert r_set.status_code == 200
+    body = r_set.get_json()
+    assert body["ok"] is True
+    assert body["model"] == "yolov10-nano"
+    assert body["changed"] is True
+    assert test_mgr.reconnect_count == 1
+
+    # Status and calibration reflect the switched model
+    status = c.get("/api/status").get_json()
+    assert status["ai_model"]["model"] == "yolov10-nano"
+    cal = c.get("/api/calibration").get_json()
+    assert "yolov10-nano" in cal["ai_model"]
+
+    # Re-applying the same model is a no-op (no unnecessary reconnect)
+    r_same = c.post("/api/model", json={"model": "yolov10-nano"})
+    assert r_same.status_code == 200
+    assert r_same.get_json()["changed"] is False
+    assert test_mgr.reconnect_count == 1
+
+    # Empty or invalid whitespace or nonexistent local archive returns 400
+    assert c.post("/api/model", json={"model": ""}).status_code == 400
+    assert c.post("/api/model", json={"model": "bad model"}).status_code == 400
+    assert c.post("/api/model", json={"model": "/nonexistent/custom.rvc2.tar.xz"}).status_code == 400
+
+    # Valid existing local NNArchive file path is accepted
+    fake_archive = tmp_path / "custom.rvc2.tar.xz"
+    fake_archive.write_bytes(b"fake-archive")
+    r_local = c.post("/api/model", json={"model": str(fake_archive)})
+    assert r_local.status_code == 200
+    assert r_local.get_json()["model"] == str(fake_archive)
+    assert test_mgr.reconnect_count == 2

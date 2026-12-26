@@ -1,4 +1,20 @@
-/* Luxonis OAK-D Lite Interactive Web Studio Frontend */
+/* Luxonis OAK-D Lite Interactive Web Studio Frontend
+ * Supports both standalone local serving (web_server.py) and static hosting
+ * paired with the local companion bridge (oak_bridge.py).
+ */
+
+const DEFAULT_BRIDGE_URL = "http://localhost:8765";
+const STORAGE_BRIDGE_URL = "oak_lite_bridge_url";
+const STORAGE_BRIDGE_TOKEN = "oak_lite_bridge_token";
+
+const bridge = {
+  baseUrl: "", // "" means same-origin
+  token: "",
+  status: "checking", // "checking" | "connected" | "auth_required" | "offline"
+  authRequired: false,
+  mode: "standalone",
+  lastError: "",
+};
 
 const state = {
   activeTab: "studio",
@@ -8,10 +24,22 @@ const state = {
   calibrationLoaded: false,
   settingsSynced: false,
   ispSynced: false,
+  modelSynced: false,
+  modelPresets: [],
+  activeModelId: "yolov6-nano",
 };
 
 function $(id) {
   return document.getElementById(id);
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 let toastTimer = null;
@@ -23,13 +51,423 @@ function showToast(msg, ms = 3200) {
   toastTimer = setTimeout(() => el.classList.add("hidden"), ms);
 }
 
-async function apiJson(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
-    ...opts,
+// =====================================================================
+// Companion Bridge Client (Auto-discovery, #hash Pairing & Auth Headers)
+// =====================================================================
+function normalizeBridgeUrl(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/\/+$/, "");
+}
+
+function getCurrentPageBaseUrl() {
+  if (window.location.protocol === "file:") {
+    return "https://your-hosted-frontend.example.com/";
+  }
+  return `${window.location.origin}${window.location.pathname}`;
+}
+
+function formatBridgeLabel(baseUrl) {
+  if (!baseUrl) return "Same-Origin";
+  try {
+    const u = new URL(baseUrl);
+    return u.host;
+  } catch (_) {
+    return baseUrl;
+  }
+}
+
+function saveBridgeConfig(baseUrl, token) {
+  try {
+    if (baseUrl !== null) {
+      localStorage.setItem(STORAGE_BRIDGE_URL, baseUrl);
+    }
+    if (token) {
+      localStorage.setItem(STORAGE_BRIDGE_TOKEN, token);
+    } else {
+      localStorage.removeItem(STORAGE_BRIDGE_TOKEN);
+    }
+  } catch (_) {
+    // ignore storage errors in restricted contexts
+  }
+}
+
+function readBootstrapParams() {
+  let foundBridge = null;
+  let foundToken = null;
+  let scrubbed = false;
+
+  const hash = (window.location.hash || "").replace(/^#/, "");
+  if (hash) {
+    const hashParams = new URLSearchParams(hash);
+    if (hashParams.has("bridge")) {
+      foundBridge = normalizeBridgeUrl(hashParams.get("bridge"));
+      scrubbed = true;
+    }
+    if (hashParams.has("token")) {
+      foundToken = (hashParams.get("token") || "").trim();
+      scrubbed = true;
+    }
+  }
+
+  const searchParams = new URLSearchParams(window.location.search || "");
+  if (foundBridge === null && searchParams.has("bridge")) {
+    foundBridge = normalizeBridgeUrl(searchParams.get("bridge"));
+    searchParams.delete("bridge");
+    scrubbed = true;
+  }
+  if (foundToken === null && searchParams.has("token")) {
+    foundToken = (searchParams.get("token") || "").trim();
+    searchParams.delete("token");
+    scrubbed = true;
+  }
+
+  if (scrubbed && window.history && window.history.replaceState) {
+    const cleanSearch = searchParams.toString();
+    const cleanUrl =
+      window.location.pathname + (cleanSearch ? `?${cleanSearch}` : "");
+    window.history.replaceState(null, "", cleanUrl);
+  }
+
+  return { foundBridge, foundToken };
+}
+
+function bridgeUrl(path, queryParams = {}, includeTokenQuery = false) {
+  const params = new URLSearchParams();
+  Object.entries(queryParams || {}).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && v !== "") {
+      params.set(k, String(v));
+    }
   });
+  if (includeTokenQuery && bridge.token) {
+    params.set("token", bridge.token);
+  }
+  const qs = params.toString();
+  const sep = path.includes("?") ? "&" : "?";
+  return `${bridge.baseUrl}${path}${qs ? sep + qs : ""}`;
+}
+
+async function apiJson(path, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (opts.body && !headers["Content-Type"]) {
+    headers["Content-Type"] = "application/json";
+  }
+  if (bridge.token) {
+    headers["X-Bridge-Token"] = bridge.token;
+  }
+  const res = await fetch(bridgeUrl(path), { ...opts, headers });
+  if (res.status === 401) {
+    bridge.status = "auth_required";
+    bridge.authRequired = true;
+    bridge.lastError = "Valid pairing token required";
+    renderBridgeUI();
+    clearAllStreams();
+    throw new Error("Bridge authentication required");
+  }
   return res.json();
 }
+
+async function probeBridge(baseUrl, token) {
+  const headers = {};
+  if (token) headers["X-Bridge-Token"] = token;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(`${baseUrl}/api/health`, {
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { reachable: false, error: `HTTP ${res.status}` };
+    }
+    const data = await res.json();
+    if (!data || !data.ok || data.service !== "oak-d-lite-bridge") {
+      return { reachable: false, error: "Not an OAK-D Lite bridge endpoint" };
+    }
+    return {
+      reachable: true,
+      authRequired: !!data.auth_required,
+      authenticated: !!data.authenticated,
+      data,
+    };
+  } catch (err) {
+    return { reachable: false, error: err && err.message ? err.message : "Unreachable" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function populateColormaps(colormaps) {
+  if (!Array.isArray(colormaps) || !colormaps.length) return;
+  const sel = $("sel-colormap");
+  if (!sel) return;
+  const current = sel.value;
+  sel.innerHTML = colormaps
+    .map((cm) => {
+      const safe = escapeHtml(cm);
+      const label = safe.charAt(0).toUpperCase() + safe.slice(1);
+      return `<option value="${safe}">${label}</option>`;
+    })
+    .join("");
+  if (colormaps.includes(current)) {
+    sel.value = current;
+  }
+}
+
+function renderBridgeUI() {
+  const dot = $("dot-bridge");
+  const txt = $("txt-bridge");
+  const banner = $("bridge-banner");
+  const bannerTitle = $("bridge-banner-title");
+  const bannerDesc = $("bridge-banner-desc");
+  const modalStatus = $("bridge-modal-status");
+  const label = formatBridgeLabel(bridge.baseUrl);
+
+  if (bridge.status === "connected") {
+    dot.className = "dot ok";
+    txt.textContent = `Bridge: ${label}`;
+    banner.classList.add("hidden");
+    modalStatus.textContent = `CONNECTED • ${bridge.baseUrl || window.location.origin} (${bridge.mode}${bridge.authRequired ? ", token auth" : ""})`;
+    modalStatus.className = "bridge-status-box mono ok";
+  } else if (bridge.status === "auth_required") {
+    dot.className = "dot";
+    txt.textContent = "Bridge: Token Needed";
+    bannerTitle.textContent = `Companion Bridge found at ${label} — pairing token required`;
+    bannerDesc.textContent =
+      "Paste the pairing token printed by oak_bridge.py or open its one-click launch link.";
+    banner.classList.remove("hidden");
+    modalStatus.textContent = `AUTH REQUIRED • Bridge reachable at ${bridge.baseUrl || window.location.origin}, enter valid pairing token`;
+    modalStatus.className = "bridge-status-box mono warn";
+  } else if (bridge.status === "offline") {
+    dot.className = "dot err";
+    txt.textContent = "Bridge: Offline";
+    bannerTitle.textContent = `Cannot reach Local Companion Bridge (${label})`;
+    bannerDesc.textContent =
+      "Run oak_bridge.py on the computer connected to your OAK-D Lite, or update the Bridge URL.";
+    banner.classList.remove("hidden");
+    modalStatus.textContent = `OFFLINE • ${bridge.baseUrl || window.location.origin} (${bridge.lastError || "unreachable"})`;
+    modalStatus.className = "bridge-status-box mono err";
+  } else {
+    dot.className = "dot";
+    txt.textContent = "Bridge: Checking...";
+    modalStatus.textContent = `Checking ${bridge.baseUrl || window.location.origin}...`;
+    modalStatus.className = "bridge-status-box mono";
+  }
+
+  const cliCmd = `./oak_bridge.py --frontend-url "${getCurrentPageBaseUrl()}" --open`;
+  const cliEl = $("bridge-cli-cmd");
+  if (cliEl) cliEl.textContent = cliCmd;
+}
+
+function openBridgeModal(focusToken = false) {
+  $("inp-bridge-url").value = bridge.baseUrl;
+  $("inp-bridge-token").value = bridge.token;
+  renderBridgeUI();
+  $("modal-bridge").classList.remove("hidden");
+  if (focusToken) {
+    $("inp-bridge-token").focus();
+  }
+}
+
+function closeBridgeModal() {
+  $("modal-bridge").classList.add("hidden");
+}
+
+function resetSyncedCameraState() {
+  state.calibrationLoaded = false;
+  state.settingsSynced = false;
+  state.ispSynced = false;
+  state.modelSynced = false;
+  state.measurePts = [];
+  drawMeasureOverlay();
+  renderMeasureSidebar();
+}
+
+async function connectToBridge(baseUrl, token, { persist = true, silent = false } = {}) {
+  const normalized = normalizeBridgeUrl(baseUrl);
+  const cleanToken = (token || "").trim();
+  const prevUrl = bridge.baseUrl;
+  const prevToken = bridge.token;
+
+  bridge.baseUrl = normalized;
+  bridge.token = cleanToken;
+  if (persist) {
+    saveBridgeConfig(normalized, cleanToken);
+  }
+
+  const probe = await probeBridge(normalized, cleanToken);
+  if (!probe.reachable) {
+    bridge.status = "offline";
+    bridge.authRequired = false;
+    bridge.lastError = probe.error;
+    clearAllStreams();
+    renderBridgeUI();
+    return false;
+  }
+
+  bridge.mode = probe.data.mode || "bridge";
+  bridge.authRequired = probe.authRequired;
+  populateColormaps(probe.data.colormaps);
+
+  if (probe.authRequired && !probe.authenticated) {
+    bridge.status = "auth_required";
+    bridge.lastError = "Invalid or missing pairing token";
+    clearAllStreams();
+    renderBridgeUI();
+    return false;
+  }
+
+  bridge.status = "connected";
+  bridge.lastError = "";
+  renderBridgeUI();
+
+  if (prevUrl !== normalized || prevToken !== cleanToken) {
+    resetSyncedCameraState();
+  }
+  updateActiveStreams(true);
+  pollStatus();
+  if (!silent) {
+    showToast(`Connected to OAK-D Lite bridge (${formatBridgeLabel(normalized)})`);
+  }
+  return true;
+}
+
+function getCandidateBridgeUrls() {
+  const candidates = [DEFAULT_BRIDGE_URL, "http://127.0.0.1:8765"];
+  const host = (window.location.hostname || "").toLowerCase();
+  if (host && host.endsWith(".linux.test")) {
+    candidates.splice(1, 0, `http://${host}:8765`);
+  }
+  return [...new Set(candidates)];
+}
+
+async function initBridge() {
+  const { foundBridge, foundToken } = readBootstrapParams();
+  let savedUrl = null;
+  let savedToken = "";
+  try {
+    savedUrl = localStorage.getItem(STORAGE_BRIDGE_URL);
+    savedToken = localStorage.getItem(STORAGE_BRIDGE_TOKEN) || "";
+  } catch (_) {
+    // ignore
+  }
+
+  if (foundBridge !== null || foundToken !== null) {
+    const targetUrl = foundBridge !== null ? foundBridge : savedUrl || DEFAULT_BRIDGE_URL;
+    const targetToken = foundToken !== null ? foundToken : savedToken;
+    const ok = await connectToBridge(targetUrl, targetToken, { persist: true, silent: true });
+    if (ok) {
+      showToast(`Paired with local bridge (${formatBridgeLabel(targetUrl)})`);
+    } else if (bridge.status === "auth_required") {
+      openBridgeModal(true);
+    }
+    return;
+  }
+
+  if (savedUrl !== null) {
+    const ok = await connectToBridge(savedUrl, savedToken, { persist: false, silent: true });
+    if (ok || bridge.status === "auth_required") {
+      if (bridge.status === "auth_required") openBridgeModal(true);
+      return;
+    }
+    // If saved localhost/127.0.0.1/same-origin URL is unreachable, probe alternate local bridge hosts
+    for (const candidate of getCandidateBridgeUrls()) {
+      if (candidate === savedUrl) continue;
+      const probe = await probeBridge(candidate, savedToken);
+      if (probe.reachable) {
+        await connectToBridge(candidate, savedToken, { persist: true, silent: true });
+        if (bridge.status === "auth_required") openBridgeModal(true);
+        return;
+      }
+    }
+    return;
+  }
+
+  // First visit with no saved config:
+  // 1) Try same-origin (for local web_server.py standalone deployments)
+  if (window.location.protocol !== "file:") {
+    const sameOriginProbe = await probeBridge("", "");
+    if (sameOriginProbe.reachable) {
+      await connectToBridge("", "", { persist: false, silent: true });
+      return;
+    }
+  }
+
+  // 2) Probe local companion bridge candidates (localhost / *.linux.test / 127.0.0.1)
+  for (const candidate of getCandidateBridgeUrls()) {
+    const probe = await probeBridge(candidate, "");
+    if (probe.reachable) {
+      await connectToBridge(candidate, "", { persist: false, silent: true });
+      if (bridge.status === "auth_required") {
+        openBridgeModal(true);
+      }
+      return;
+    }
+  }
+
+  await connectToBridge(DEFAULT_BRIDGE_URL, "", { persist: false, silent: true });
+}
+
+// Bridge modal & banner events
+$("btn-bridge-modal").addEventListener("click", () => openBridgeModal(bridge.status === "auth_required"));
+$("btn-banner-open-modal").addEventListener("click", () => openBridgeModal(bridge.status === "auth_required"));
+$("btn-banner-retry").addEventListener("click", () => {
+  connectToBridge(bridge.baseUrl, bridge.token, { persist: false });
+});
+$("btn-bridge-close").addEventListener("click", closeBridgeModal);
+$("modal-bridge").addEventListener("click", (e) => {
+  if (e.target === $("modal-bridge")) closeBridgeModal();
+});
+window.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("modal-bridge").classList.contains("hidden")) {
+    closeBridgeModal();
+  }
+});
+
+$("btn-toggle-token").addEventListener("click", () => {
+  const inp = $("inp-bridge-token");
+  const isPwd = inp.type === "password";
+  inp.type = isPwd ? "text" : "password";
+  $("btn-toggle-token").textContent = isPwd ? "Hide" : "Show";
+});
+
+$("btn-bridge-connect").addEventListener("click", async () => {
+  const url = $("inp-bridge-url").value;
+  const tok = $("inp-bridge-token").value;
+  const ok = await connectToBridge(url, tok, { persist: true });
+  if (ok) {
+    closeBridgeModal();
+  } else if (bridge.status === "auth_required") {
+    showToast("Pairing token rejected by bridge");
+  } else {
+    showToast("Could not reach bridge — check URL and ensure oak_bridge.py is running");
+  }
+});
+
+$("btn-bridge-same-origin").addEventListener("click", async () => {
+  $("inp-bridge-url").value = "";
+  const tok = $("inp-bridge-token").value;
+  const ok = await connectToBridge("", tok, { persist: true });
+  if (ok) closeBridgeModal();
+});
+
+$("btn-bridge-clear").addEventListener("click", () => {
+  $("inp-bridge-token").value = "";
+  bridge.token = "";
+  saveBridgeConfig(bridge.baseUrl, "");
+  showToast("Cleared saved pairing token");
+  connectToBridge(bridge.baseUrl, "", { persist: true, silent: true });
+});
+
+$("btn-copy-cli").addEventListener("click", async () => {
+  const cmd = $("bridge-cli-cmd").textContent;
+  try {
+    await navigator.clipboard.writeText(cmd);
+    showToast("Copied oak_bridge.py launch command");
+  } catch (_) {
+    showToast("Copy failed — select command text manually");
+  }
+});
 
 // =====================================================================
 // Stream Connection Manager (avoids browser 6-connection MJPEG limit!)
@@ -46,18 +484,31 @@ const ALL_STREAM_IMGS = [
   "img-scan-preview",
 ];
 
-function setStream(imgId, feed, fps = 15) {
+function setStream(imgId, feed, fps = 15, force = false) {
   const el = $(imgId);
   if (!el) return;
-  const target = feed ? `/stream/${feed}?fps=${fps}` : "";
-  if (el.dataset.streamUrl !== target) {
+  const target =
+    feed && bridge.status === "connected"
+      ? bridgeUrl(`/stream/${feed}`, { fps }, true)
+      : "";
+  if (force || el.dataset.streamUrl !== target) {
     el.dataset.streamUrl = target;
     el.src = target;
   }
 }
 
-function updateActiveStreams() {
-  // First clear streams not needed on active tab
+function clearAllStreams() {
+  for (const id of ALL_STREAM_IMGS) {
+    setStream(id, null, 0, true);
+  }
+}
+
+function updateActiveStreams(force = false) {
+  if (bridge.status !== "connected") {
+    clearAllStreams();
+    return;
+  }
+
   const keep = {};
   if (state.activeTab === "studio") {
     if (state.splitMode) {
@@ -79,9 +530,9 @@ function updateActiveStreams() {
 
   for (const id of ALL_STREAM_IMGS) {
     if (keep[id]) {
-      setStream(id, keep[id][0], keep[id][1]);
+      setStream(id, keep[id][0], keep[id][1], force);
     } else {
-      setStream(id, null);
+      setStream(id, null, 0, force);
     }
   }
 }
@@ -99,10 +550,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
     });
     updateActiveStreams();
     if (tab === "scanner") {
-      refreshScansList();
+      if (bridge.status === "connected") refreshScansList();
       viewer3d.resize();
     } else if (tab === "telemetry") {
-      loadCalibration();
+      if (bridge.status === "connected") loadCalibration();
     }
   });
 });
@@ -131,17 +582,33 @@ $("btn-split-toggle").addEventListener("click", () => {
 
 // Topbar actions
 $("btn-snapshot").addEventListener("click", async () => {
-  const res = await apiJson("/api/snapshot", { method: "POST" });
-  if (res.ok) {
-    showToast(`Saved 6-channel snapshot bundle (${res.timestamp}) to snapshots/`);
-  } else {
-    showToast(`Snapshot failed: ${res.error}`);
+  if (bridge.status !== "connected") {
+    openBridgeModal(bridge.status === "auth_required");
+    return;
+  }
+  try {
+    const res = await apiJson("/api/snapshot", { method: "POST" });
+    if (res.ok) {
+      showToast(`Saved 6-channel snapshot bundle (${res.timestamp}) to snapshots/`);
+    } else {
+      showToast(`Snapshot failed: ${res.error}`);
+    }
+  } catch (err) {
+    showToast(`Snapshot failed: ${err.message}`);
   }
 });
 
 $("btn-reconnect").addEventListener("click", async () => {
+  if (bridge.status !== "connected") {
+    openBridgeModal(bridge.status === "auth_required");
+    return;
+  }
   showToast("Rebooting & reconnecting OAK-D Lite...");
-  await apiJson("/api/reconnect", { method: "POST" });
+  try {
+    await apiJson("/api/reconnect", { method: "POST" });
+  } catch (err) {
+    showToast(`Reconnect failed: ${err.message}`);
+  }
 });
 
 // =====================================================================
@@ -232,25 +699,30 @@ function renderMeasureSidebar() {
 }
 
 overlayCanvas.addEventListener("click", async (ev) => {
+  if (bridge.status !== "connected") return;
   const rect = overlayCanvas.getBoundingClientRect();
   const u = (ev.clientX - rect.left) / rect.width;
   const v = (ev.clientY - rect.top) / rect.height;
   const ref = state.measurePts.length === 1 ? state.measurePts[0] : null;
-  const res = await apiJson("/api/measure", {
-    method: "POST",
-    body: JSON.stringify({ u, v, ref }),
-  });
-  if (!res.valid) {
-    showToast(res.error || "No valid stereo depth at clicked pixel");
-    return;
+  try {
+    const res = await apiJson("/api/measure", {
+      method: "POST",
+      body: JSON.stringify({ u, v, ref }),
+    });
+    if (!res.valid) {
+      showToast(res.error || "No valid stereo depth at clicked pixel");
+      return;
+    }
+    if (state.measurePts.length >= 2) {
+      state.measurePts = [res];
+    } else {
+      state.measurePts.push(res);
+    }
+    drawMeasureOverlay();
+    renderMeasureSidebar();
+  } catch (err) {
+    showToast(`Measurement failed: ${err.message}`);
   }
-  if (state.measurePts.length >= 2) {
-    state.measurePts = [res];
-  } else {
-    state.measurePts.push(res);
-  }
-  drawMeasureOverlay();
-  renderMeasureSidebar();
 });
 
 $("btn-clear-measure").addEventListener("click", () => {
@@ -266,9 +738,10 @@ window.addEventListener("resize", drawMeasureOverlay);
 // =====================================================================
 let settingsTimer = null;
 function pushSettings(payload) {
+  if (bridge.status !== "connected") return;
   clearTimeout(settingsTimer);
   settingsTimer = setTimeout(() => {
-    apiJson("/api/settings", { method: "POST", body: JSON.stringify(payload) });
+    apiJson("/api/settings", { method: "POST", body: JSON.stringify(payload) }).catch(() => {});
   }, 80);
 }
 
@@ -297,17 +770,133 @@ $("rng-trails").addEventListener("input", (e) => {
 });
 
 // =====================================================================
+// Spatial AI Model Switcher (Luxonis Model Zoo RVC2 & Local NNArchive)
+// =====================================================================
+function updateModelDescription() {
+  const sel = $("sel-ai-model");
+  const val = sel.value;
+  const customRow = $("row-ai-model-custom");
+  const descEl = $("txt-ai-model-desc");
+  if (val === "__custom__") {
+    customRow.classList.remove("hidden");
+    descEl.textContent = "Enter any RVC2 detection slug from Luxonis HubAI or a local .rvc2.tar.xz path.";
+    return;
+  }
+  customRow.classList.add("hidden");
+  const preset = state.modelPresets.find((p) => p.id === val);
+  descEl.textContent = preset ? preset.description : "Custom RVC2 detection model";
+}
+
+function syncModelSelector(modelInfo) {
+  if (!modelInfo) return;
+  const presets = Array.isArray(modelInfo.presets) ? modelInfo.presets : [];
+  const sel = $("sel-ai-model");
+
+  if (presets.length && !state.modelPresets.length) {
+    state.modelPresets = presets;
+    sel.innerHTML =
+      presets
+        .map(
+          (p) =>
+            `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} (${escapeHtml(p.input_size || "RVC2")})</option>`
+        )
+        .join("") +
+      `<option value="__custom__">Custom HubAI slug or local .tar.xz...</option>`;
+  }
+
+  const activeId = modelInfo.model || "yolov6-nano";
+  const badge = $("badge-ai-model");
+  if (badge) {
+    badge.textContent = modelInfo.class_count
+      ? `${activeId} (${modelInfo.class_count} cls)`
+      : activeId;
+  }
+  const splitBadge = $("badge-split-ai");
+  if (splitBadge) {
+    splitBadge.textContent = `Spatial AI (RGB + ${modelInfo.display_name || activeId})`;
+  }
+
+  const btn = $("btn-apply-model");
+  if (btn) {
+    btn.disabled = !!modelInfo.switching;
+    btn.textContent = modelInfo.switching ? "Reloading VPU..." : "Apply & Reload VPU";
+  }
+
+  if (!state.modelSynced || state.activeModelId !== activeId) {
+    state.activeModelId = activeId;
+    state.calibrationLoaded = false;
+    const isPreset = state.modelPresets.some((p) => p.id === activeId);
+    if (isPreset) {
+      sel.value = activeId;
+    } else {
+      sel.value = "__custom__";
+      $("inp-ai-model-custom").value = activeId;
+    }
+    updateModelDescription();
+    state.modelSynced = true;
+  }
+}
+
+$("sel-ai-model").addEventListener("change", updateModelDescription);
+
+$("btn-apply-model").addEventListener("click", async () => {
+  if (bridge.status !== "connected") {
+    openBridgeModal(bridge.status === "auth_required");
+    return;
+  }
+  const selVal = $("sel-ai-model").value;
+  const targetModel =
+    selVal === "__custom__" ? $("inp-ai-model-custom").value.trim() : selVal;
+  if (!targetModel) {
+    showToast("Enter a Luxonis Model Zoo slug or local .tar.xz path");
+    return;
+  }
+
+  const btn = $("btn-apply-model");
+  btn.disabled = true;
+  btn.textContent = "Reloading VPU...";
+  try {
+    const res = await apiJson("/api/model", {
+      method: "POST",
+      body: JSON.stringify({ model: targetModel }),
+    });
+    if (res.ok) {
+      state.modelSynced = false;
+      syncModelSelector(res);
+      showToast(
+        res.changed
+          ? `Switching Spatial AI model to ${res.model} (reloading VPU)...`
+          : `Model ${res.model} is already active`
+      );
+    } else {
+      showToast(`Model switch failed: ${res.error || "Unknown error"}`);
+      btn.disabled = false;
+      btn.textContent = "Apply & Reload VPU";
+    }
+  } catch (err) {
+    showToast(`Model switch failed: ${err.message}`);
+    btn.disabled = false;
+    btn.textContent = "Apply & Reload VPU";
+  }
+});
+
+// =====================================================================
 // Live Camera Hardware ISP Controls
 // =====================================================================
 let ispTimer = null;
 function sendIsp(payload) {
+  if (bridge.status !== "connected") return;
   clearTimeout(ispTimer);
   ispTimer = setTimeout(async () => {
-    const res = await apiJson("/api/camera_control", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok && res.error) showToast(`ISP Error: ${res.error}`);
+    try {
+      const res = await apiJson("/api/camera_control", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok && res.error) showToast(`ISP Error: ${res.error}`);
+    } catch (err) {
+      showToast(`ISP Error: ${err.message}`);
+    }
   }, 80);
 }
 
@@ -364,13 +953,18 @@ $("rng-wb").addEventListener("input", (e) => {
 });
 
 $("btn-isp-reset").addEventListener("click", async () => {
-  const res = await apiJson("/api/camera_control", {
-    method: "POST",
-    body: JSON.stringify({ reset: true }),
-  });
-  if (res.ok) {
-    syncIspInputs(res.camera_control);
-    showToast("Camera ISP reset to auto defaults");
+  if (bridge.status !== "connected") return;
+  try {
+    const res = await apiJson("/api/camera_control", {
+      method: "POST",
+      body: JSON.stringify({ reset: true }),
+    });
+    if (res.ok) {
+      syncIspInputs(res.camera_control);
+      showToast("Camera ISP reset to auto defaults");
+    }
+  } catch (err) {
+    showToast(`ISP reset failed: ${err.message}`);
   }
 });
 
@@ -584,7 +1178,7 @@ function stopLivePcStream() {
 
 async function livePcStreamLoop() {
   while (livePcStreaming) {
-    if (state.activeTab !== "scanner") {
+    if (state.activeTab !== "scanner" || bridge.status !== "connected") {
       await new Promise((r) => setTimeout(r, 300));
       continue;
     }
@@ -609,6 +1203,10 @@ async function livePcStreamLoop() {
 }
 
 $("btn-live-pc-stream").addEventListener("click", () => {
+  if (bridge.status !== "connected") {
+    openBridgeModal(bridge.status === "auth_required");
+    return;
+  }
   if (livePcStreaming) {
     stopLivePcStream();
   } else {
@@ -625,21 +1223,37 @@ $("btn-live-pc-stream").addEventListener("click", () => {
 });
 
 $("btn-live-pc").addEventListener("click", async () => {
+  if (bridge.status !== "connected") {
+    openBridgeModal(bridge.status === "auth_required");
+    return;
+  }
   stopLivePcStream();
   const maxMm = Number($("rng-pc-max").value);
   $("viewer-hud").textContent = "Capturing live RGB-D 3D point cloud...";
-  const res = await apiJson(`/api/pointcloud/live?min_mm=200&max_mm=${maxMm}&step=3`);
-  if (res.ok) {
-    viewer3d.loadData(res, false);
-  } else {
-    showToast(res.error || "Could not capture live point cloud");
+  try {
+    const res = await apiJson(`/api/pointcloud/live?min_mm=200&max_mm=${maxMm}&step=3`);
+    if (res.ok) {
+      viewer3d.loadData(res, false);
+    } else {
+      showToast(res.error || "Could not capture live point cloud");
+    }
+  } catch (err) {
+    showToast(err.message);
   }
 });
 
 $("btn-dl-ply").addEventListener("click", () => {
+  if (bridge.status !== "connected") {
+    openBridgeModal(bridge.status === "auth_required");
+    return;
+  }
   const maxMm = Number($("rng-pc-max").value);
   showToast("Exporting full-resolution colored .PLY point cloud...");
-  window.location.href = `/api/pointcloud/live.ply?min_mm=200&max_mm=${maxMm}&step=1`;
+  window.location.href = bridgeUrl(
+    "/api/pointcloud/live.ply",
+    { min_mm: 200, max_mm: maxMm, step: 1 },
+    true
+  );
 });
 
 $("btn-pc-spin").addEventListener("click", () => viewer3d.toggleSpin());
@@ -656,56 +1270,86 @@ $("rng-scan-frames").addEventListener("input", (e) => {
 });
 
 $("btn-start-scan").addEventListener("click", async () => {
+  if (bridge.status !== "connected") {
+    openBridgeModal(bridge.status === "auth_required");
+    return;
+  }
   const payload = {
     name: $("inp-scan-name").value.trim() || "oak_scan",
     min_dist: Number($("inp-scan-min").value),
     max_dist: Number($("inp-scan-max").value),
     frames: Number($("rng-scan-frames").value),
   };
-  const job = await apiJson("/api/scan/start", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-  updateScanJobUI(job);
+  try {
+    const job = await apiJson("/api/scan/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    updateScanJobUI(job);
+  } catch (err) {
+    showToast(`3D Scan failed: ${err.message}`);
+  }
 });
 
 $("btn-refresh-scans").addEventListener("click", refreshScansList);
 
 async function refreshScansList() {
-  const data = await apiJson("/api/scans");
-  const list = $("scan-list");
-  if (!data.scans || !data.scans.length) {
-    list.innerHTML = `<div class="empty-note">No scans found in scan_output/.</div>`;
-    return;
+  if (bridge.status !== "connected") return;
+  try {
+    const data = await apiJson("/api/scans");
+    const list = $("scan-list");
+    if (!data.scans || !data.scans.length) {
+      list.innerHTML = `<div class="empty-note">No scans found in scan_output/.</div>`;
+      return;
+    }
+    list.innerHTML = data.scans
+      .map((s) => {
+        const safeName = escapeHtml(s.name);
+        const links = Object.entries(s.files)
+          .map(([ext, meta]) => {
+            const href = bridgeUrl(
+              `/downloads/scans/${encodeURIComponent(meta.filename)}`,
+              {},
+              true
+            );
+            return `<a class="dl-link mono" href="${escapeHtml(href)}">.${escapeHtml(ext.toUpperCase())} (${meta.size_kb} KB)</a>`;
+          })
+          .join("");
+        return `
+          <div class="scan-item">
+            <div class="scan-item-head">
+              <strong class="mono">${safeName}</strong>
+              <button class="btn btn-small btn-secondary btn-preview-scan" data-scan-name="${safeName}">View 3D</button>
+            </div>
+            <div class="scan-links">${links}</div>
+          </div>`;
+      })
+      .join("");
+  } catch (_) {
+    // handled by bridge state
   }
-  list.innerHTML = data.scans
-    .map((s) => {
-      const links = Object.entries(s.files)
-        .map(
-          ([ext, meta]) =>
-            `<a class="dl-link mono" href="/downloads/scans/${encodeURIComponent(meta.filename)}">.${ext.toUpperCase()} (${meta.size_kb} KB)</a>`
-        )
-        .join("");
-      return `
-        <div class="scan-item">
-          <div class="scan-item-head">
-            <strong class="mono">${s.name}</strong>
-            <button class="btn btn-small btn-secondary" onclick="window.previewSavedScan('${s.name}')">View 3D</button>
-          </div>
-          <div class="scan-links">${links}</div>
-        </div>`;
-    })
-    .join("");
 }
 
+$("scan-list").addEventListener("click", (e) => {
+  const btn = e.target.closest(".btn-preview-scan");
+  if (btn && btn.dataset.scanName) {
+    window.previewSavedScan(btn.dataset.scanName);
+  }
+});
+
 window.previewSavedScan = async (name) => {
+  if (bridge.status !== "connected") return;
   stopLivePcStream();
   $("viewer-hud").textContent = `Loading ${name}...`;
-  const res = await apiJson(`/api/scans/${encodeURIComponent(name)}/preview`);
-  if (res.ok) {
-    viewer3d.loadData(res, false);
-  } else {
-    showToast(res.error || "Failed to load scan preview");
+  try {
+    const res = await apiJson(`/api/scans/${encodeURIComponent(name)}/preview`);
+    if (res.ok) {
+      viewer3d.loadData(res, false);
+    } else {
+      showToast(res.error || "Failed to load scan preview");
+    }
+  } catch (err) {
+    showToast(err.message);
   }
 };
 
@@ -738,37 +1382,43 @@ function updateScanJobUI(job) {
 // Telemetry, Calibration & Sparkline Polling
 // =====================================================================
 async function loadCalibration() {
-  const data = await apiJson("/api/calibration");
-  const diag = data.diagnostics || {};
-  const cal = data.calibration || {};
+  if (bridge.status !== "connected") return;
+  try {
+    const data = await apiJson("/api/calibration");
+    const diag = data.diagnostics || {};
+    const cal = data.calibration || {};
 
-  if (diag.connected_cameras) {
-    $("sensor-table").innerHTML = diag.connected_cameras
-      .map(
-        (c) => `
-        <div class="info-row">
-          <span><strong>${c.socket}</strong> &mdash; ${c.sensor_name}</span>
-          <span class="mono muted">${c.width}&times;${c.height} (${c.has_autofocus ? "AF" : "Fixed"})</span>
-        </div>`
-      )
-      .join("") +
-      `<div class="info-row"><span><strong>AI Accelerator</strong></span><span class="mono">${data.ai_model}</span></div>`;
-  }
+    if (diag.connected_cameras) {
+      $("sensor-table").innerHTML =
+        diag.connected_cameras
+          .map(
+            (c) => `
+          <div class="info-row">
+            <span><strong>${escapeHtml(c.socket)}</strong> &mdash; ${escapeHtml(c.sensor_name)}</span>
+            <span class="mono muted">${c.width}&times;${c.height} (${c.has_autofocus ? "AF" : "Fixed"})</span>
+          </div>`
+          )
+          .join("") +
+        `<div class="info-row"><span><strong>AI Accelerator</strong></span><span class="mono">${escapeHtml(data.ai_model || "--")}</span></div>`;
+    }
 
-  if (cal.rgb_intrinsics_640x480) {
-    $("cal-baseline").textContent = `Baseline ${cal.baseline_cm} cm`;
-    const K = cal.rgb_intrinsics_640x480;
-    const matStr = K.matrix
-      .map((row) => "[ " + row.map((v) => String(v).padStart(7, " ")).join("  ") + " ]")
-      .join("\n");
-    $("calib-details").innerHTML = `
-      <div class="info-row"><span>RGB Horizontal FOV</span><span class="mono">${cal.fov_rgb_deg}&deg;</span></div>
-      <div class="info-row"><span>Stereo Mono FOV (L / R)</span><span class="mono">${cal.fov_left_deg}&deg; / ${cal.fov_right_deg}&deg;</span></div>
-      <div class="info-row"><span>RGB Focal Length (640&times;480)</span><span class="mono">fx=${K.fx}, fy=${K.fy}</span></div>
-      <div class="info-row"><span>RGB Optical Center</span><span class="mono">cx=${K.cx}, cy=${K.cy}</span></div>
-      <div class="matrix-box mono">K (CAM_A 640x480):\n${matStr}</div>
-    `;
-    state.calibrationLoaded = true;
+    if (cal.rgb_intrinsics_640x480) {
+      $("cal-baseline").textContent = `Baseline ${cal.baseline_cm} cm`;
+      const K = cal.rgb_intrinsics_640x480;
+      const matStr = K.matrix
+        .map((row) => "[ " + row.map((v) => String(v).padStart(7, " ")).join("  ") + " ]")
+        .join("\n");
+      $("calib-details").innerHTML = `
+        <div class="info-row"><span>RGB Horizontal FOV</span><span class="mono">${cal.fov_rgb_deg}&deg;</span></div>
+        <div class="info-row"><span>Stereo Mono FOV (L / R)</span><span class="mono">${cal.fov_left_deg}&deg; / ${cal.fov_right_deg}&deg;</span></div>
+        <div class="info-row"><span>RGB Focal Length (640&times;480)</span><span class="mono">fx=${K.fx}, fy=${K.fy}</span></div>
+        <div class="info-row"><span>RGB Optical Center</span><span class="mono">cx=${K.cx}, cy=${K.cy}</span></div>
+        <div class="matrix-box mono">K (CAM_A 640x480):\n${matStr}</div>
+      `;
+      state.calibrationLoaded = true;
+    }
+  } catch (_) {
+    // ignore transient failures
   }
 }
 
@@ -811,7 +1461,21 @@ function drawTempSparkline(history) {
   ctx.fillText(`${minT.toFixed(0)}°C`, 6, h - 5);
 }
 
+let lastBridgeRetryAt = 0;
+
 async function pollStatus() {
+  if (bridge.status !== "connected") {
+    const now = Date.now();
+    if (bridge.status === "offline" && now - lastBridgeRetryAt >= 2500) {
+      lastBridgeRetryAt = now;
+      await connectToBridge(bridge.baseUrl, bridge.token, { persist: false, silent: true });
+    }
+    $("dot-state").className = "dot err";
+    $("txt-state").textContent =
+      bridge.status === "auth_required" ? "Bridge auth required" : "Bridge offline";
+    return;
+  }
+
   try {
     const s = await apiJson("/api/status");
 
@@ -843,6 +1507,10 @@ async function pollStatus() {
       state.ispSynced = true;
     }
 
+    if (s.ai_model) {
+      syncModelSelector(s.ai_model);
+    }
+
     // Spatial AI detections sidebar
     const dets = s.detections || [];
     $("det-count").textContent = `${dets.length} object${dets.length === 1 ? "" : "s"}`;
@@ -852,7 +1520,7 @@ async function pollStatus() {
           (d) => `
           <div class="det-item">
             <div>
-              <div class="det-name">${d.label}</div>
+              <div class="det-name">${escapeHtml(d.label)}</div>
               <div class="det-coords mono">Z: ${(d.z_mm / 1000).toFixed(2)}m &bull; X: ${(d.x_mm / 1000).toFixed(2)}m &bull; Y: ${(d.y_mm / 1000).toFixed(2)}m</div>
             </div>
             <div class="det-conf mono">${Math.round(d.confidence * 100)}%</div>
@@ -894,7 +1562,7 @@ async function pollStatus() {
     $("fps-grid").innerHTML = [
       ["RGB", s.fps.rgb],
       ["Depth", s.fps.depth],
-      ["YOLO AI", s.fps.det],
+      ["Spatial AI", s.fps.det],
       ["Edges", s.fps.edge],
       ["OptFlow", s.fps.ft],
     ]
@@ -908,12 +1576,20 @@ async function pollStatus() {
       }
     }
   } catch (err) {
+    if (bridge.status === "connected") {
+      bridge.status = "offline";
+      bridge.lastError = err && err.message ? err.message : "Connection lost";
+      clearAllStreams();
+      renderBridgeUI();
+    }
     $("dot-state").className = "dot err";
-    $("txt-state").textContent = "Server offline";
+    $("txt-state").textContent =
+      bridge.status === "auth_required" ? "Bridge auth required" : "Bridge offline";
   }
 }
 
 // Startup
-updateActiveStreams();
-pollStatus();
-setInterval(pollStatus, 1000);
+renderBridgeUI();
+initBridge().finally(() => {
+  setInterval(pollStatus, 1000);
+});

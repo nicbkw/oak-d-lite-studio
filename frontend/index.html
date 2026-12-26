@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Luxonis OAK-D Lite — Spatial AI &amp; Vision Studio</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <link rel="stylesheet" href="style.css" />
 </head>
 <body>
   <header class="topbar">
@@ -17,6 +17,10 @@
     </div>
 
     <div class="status-pills">
+      <button class="pill pill-btn" id="btn-bridge-modal" title="Configure Local Companion Bridge URL &amp; Pairing Token">
+        <span class="dot" id="dot-bridge"></span>
+        <span id="txt-bridge">Bridge: Checking...</span>
+      </button>
       <div class="pill" id="pill-state">
         <span class="dot" id="dot-state"></span>
         <span id="txt-state">Connecting...</span>
@@ -41,6 +45,20 @@
     <button class="tab" data-tab="telemetry">Hardware &amp; Calibration</button>
   </nav>
 
+  <!-- Companion Bridge Connection Banner (shown only when bridge is offline or unauthorized) -->
+  <div id="bridge-banner" class="bridge-banner hidden" role="status">
+    <div class="bridge-banner-text">
+      <strong id="bridge-banner-title">Local Companion Bridge not connected</strong>
+      <span id="bridge-banner-desc" class="muted">
+        Start the local OAK-D Lite bridge on the machine with the camera plugged in, then connect.
+      </span>
+    </div>
+    <div class="bridge-banner-actions">
+      <button class="btn btn-primary btn-small" id="btn-banner-open-modal">Configure Bridge</button>
+      <button class="btn btn-ghost btn-small" id="btn-banner-retry">Retry</button>
+    </div>
+  </div>
+
   <main class="workspace">
     <!-- ================================================================
          TAB 1: LIVE STUDIO & 3D MEASUREMENT
@@ -50,7 +68,7 @@
         <div class="card stage-card">
           <div class="card-header">
             <div class="feed-selector" id="feed-selector">
-              <button class="chip active" data-feed="spatial_ai">Spatial AI (YOLO)</button>
+              <button class="chip active" data-feed="spatial_ai">Spatial AI</button>
               <button class="chip" data-feed="quad">2&times;2 Quad View</button>
               <button class="chip" data-feed="blend">RGB + Depth Blend</button>
               <button class="chip" data-feed="depth">Metric Depth</button>
@@ -81,7 +99,7 @@
 
           <div class="stage-split hidden" id="stage-split">
             <div class="split-pane">
-              <span class="pane-badge">Spatial AI (RGB + YOLOv6-Nano)</span>
+              <span class="pane-badge" id="badge-split-ai">Spatial AI (RGB + YOLOv6 Nano)</span>
               <img id="img-split-left" alt="Spatial AI stream" />
             </div>
             <div class="split-pane">
@@ -114,6 +132,34 @@
             </div>
           </div>
 
+          <!-- On-Chip Spatial AI Model Switcher -->
+          <div class="card">
+            <div class="card-header">
+              <h2>Spatial AI Model</h2>
+              <span class="badge mono" id="badge-ai-model">yolov6-nano</span>
+            </div>
+            <div class="controls-stack">
+              <label class="ctrl-row">
+                <span>VPU Detection Model (RVC2)</span>
+                <select id="sel-ai-model">
+                  <option value="yolov6-nano">YOLOv6 Nano (512x384)</option>
+                  <option value="yolov10-nano">YOLOv10 Nano (512x288)</option>
+                  <option value="mobilenet-ssd">MobileNet-SSD (300x300)</option>
+                  <option value="ppe-detection">PPE Safety Gear (640x640)</option>
+                  <option value="license-plate-detection">License Plate Detection (640x640)</option>
+                  <option value="qrdet">QR Code Detection (512x288)</option>
+                  <option value="__custom__">Custom HubAI slug or local .tar.xz...</option>
+                </select>
+              </label>
+              <div class="small muted" id="txt-ai-model-desc">General object detection (80 COCO classes, fast default)</div>
+              <label class="ctrl-row hidden" id="row-ai-model-custom">
+                <span>Custom Model Slug or Archive Path</span>
+                <input type="text" id="inp-ai-model-custom" placeholder="e.g. yolov10-nano or /path/to/model.rvc2.tar.xz" />
+              </label>
+              <button class="btn btn-secondary btn-small" id="btn-apply-model">Apply &amp; Reload VPU</button>
+            </div>
+          </div>
+
           <!-- Display & Depth Tuning -->
           <div class="card">
             <div class="card-header">
@@ -123,9 +169,12 @@
               <label class="ctrl-row">
                 <span>Depth Colormap</span>
                 <select id="sel-colormap">
-                  {% for cm in colormaps %}
-                  <option value="{{ cm }}">{{ cm|capitalize }}</option>
-                  {% endfor %}
+                  <option value="turbo">Turbo</option>
+                  <option value="jet">Jet</option>
+                  <option value="inferno">Inferno</option>
+                  <option value="viridis">Viridis</option>
+                  <option value="magma">Magma</option>
+                  <option value="bone">Bone</option>
                 </select>
               </label>
 
@@ -331,7 +380,7 @@
           </div>
           <div class="viewer-wrap">
             <canvas id="canvas-3d" width="900" height="540"></canvas>
-            <div class="viewer-hud mono" id="viewer-hud">Click "Capture Live 3D Cloud" or load a saved scan &rarr;</div>
+            <div class="viewer-hud mono" id="viewer-hud">Click "Capture Frame" or load a saved scan &rarr;</div>
           </div>
           <div class="viewer-footer">
             <label class="inline-field">
@@ -474,8 +523,55 @@
     </section>
   </main>
 
+  <!-- Companion Bridge Connection Modal -->
+  <div id="modal-bridge" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modal-bridge-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="modal-bridge-title">Local Companion Bridge</h2>
+          <p class="small muted">Connect this web studio to an OAK-D Lite running via <code class="mono">oak_bridge.py</code>.</p>
+        </div>
+        <button class="btn btn-ghost btn-small" id="btn-bridge-close" aria-label="Close modal">&times;</button>
+      </div>
+
+      <div class="modal-body controls-stack">
+        <div class="bridge-status-box mono" id="bridge-modal-status">Checking bridge...</div>
+
+        <label class="ctrl-row">
+          <span>Bridge URL <span class="muted small">(leave blank for same-origin local server)</span></span>
+          <input type="url" id="inp-bridge-url" placeholder="http://localhost:8765" autocomplete="off" />
+        </label>
+
+        <label class="ctrl-row">
+          <span>Pairing Token <span class="muted small">(printed by oak_bridge.py on startup)</span></span>
+          <div class="input-with-btn">
+            <input type="password" id="inp-bridge-token" placeholder="Paste pairing token (if required)" autocomplete="off" />
+            <button type="button" class="btn btn-ghost btn-small" id="btn-toggle-token">Show</button>
+          </div>
+        </label>
+
+        <div class="modal-actions">
+          <button type="button" class="btn btn-primary" id="btn-bridge-connect">Test &amp; Connect</button>
+          <button type="button" class="btn btn-secondary" id="btn-bridge-same-origin">Use Same-Origin</button>
+          <button type="button" class="btn btn-ghost" id="btn-bridge-clear">Clear Token</button>
+        </div>
+
+        <div class="bridge-help-box">
+          <div class="small"><strong>Quick Start on Your Camera Machine</strong></div>
+          <div class="code-copy-row">
+            <code class="mono" id="bridge-cli-cmd">./oak_bridge.py --open</code>
+            <button type="button" class="btn btn-secondary btn-small" id="btn-copy-cli">Copy</button>
+          </div>
+          <p class="small muted">
+            Opening the launch link printed by <code class="mono">oak_bridge.py</code> auto-pairs via <code class="mono">#bridge=...&amp;token=...</code> (kept client-side in the URL fragment, never sent to the static host). Chrome, Edge, and Firefox allow HTTPS pages to reach <code class="mono">http://127.0.0.1</code>; Safari requires running locally over HTTP.
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="app.js"></script>
 </body>
 </html>
