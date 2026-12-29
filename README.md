@@ -77,8 +77,10 @@ Pass `--frontend-url` matching the **exact URL** where `frontend/` is served:
 What `oak_bridge.py` does automatically:
 1. Listens on port `8765` (`127.0.0.1` on standard desktops; auto-switches to `0.0.0.0` inside ChromeOS Crostini / Docker containers so the host browser can reach it).
 2. Generates a random 192-bit pairing token (override with `--token` / `OAK_BRIDGE_TOKEN`, or disable with `--no-auth`).
-3. Sends CORS, **Chrome Private Network Access** (`Access-Control-Allow-Private-Network: true`), and `Cross-Origin-Resource-Policy: cross-origin` headers for your frontend origin.
-4. Prints and (with `--open`) launches a one-click URL:
+3. Redacts `?token=` / `&token=` values to `[REDACTED]` in Werkzeug access logs so the pairing token is never leaked into terminal scrollback, journals, or log files.
+4. Enforces per-IP rate limiting (`10` failed auth attempts per `60 s` → HTTP `429`, plus a `60 req/min` cap and token-oracle guard on `/api/health`) so devices on bridged interfaces cannot hammer or brute-force the bridge.
+5. Sends CORS, **Chrome Private Network Access** (`Access-Control-Allow-Private-Network: true`), and `Cross-Origin-Resource-Policy: cross-origin` headers for your frontend origin.
+6. Prints and (with `--open`) launches a one-click URL:
    `https://your-user.github.io/your-repo/#bridge=http%3A%2F%2Flocalhost%3A8765&token=<token>`
    Because `#bridge` and `#token` live in the URL hash fragment, the token is never sent to the static host; `frontend/app.js` saves it to `localStorage` and scrubs the URL bar immediately.
 
@@ -108,6 +110,8 @@ Run both the UI and hardware API on a single port:
 Then open **http://localhost:8080**. The frontend automatically detects same-origin `/api/health` and connects without needing a separate bridge URL or token.
 
 Optional flags on `web_server.py`: `--model <slug|path>`, `--token <secret>`, `--allow-origin <origin>`, `--api-only`.
+
+> **Security note:** Binding `web_server.py` (or `oak_bridge.py --no-auth`) to `0.0.0.0` or `::` without `--token` prints a `[SECURITY WARNING]` banner to `stderr`. Pass `--token <secret>` on untrusted networks to require authentication (with automatic `?token=[REDACTED]` access-log filtering and per-IP `429` rate limiting).
 
 ---
 
@@ -155,7 +159,8 @@ Running an OAK-D Lite inside ChromeOS's Linux development environment (**Crostin
 * On ChromeOS, the Chrome browser runs on the **ChromeOS host**, while `oak_bridge.py` runs inside the **`penguin` Linux container**.
 * A service bound strictly to `127.0.0.1` inside `penguin` is not reachable from the ChromeOS browser (resulting in `OFFLINE • Failed to fetch`).
 * **Built-in Crostini handling:**
-  * `oak_bridge.py` detects Crostini via `/dev/.cros_milestone` and automatically defaults `--host` to `0.0.0.0` (while keeping pairing-token authentication enabled) and advertises `http://localhost:8765`.
+  * `oak_bridge.py` detects Crostini via `/dev/.cros_milestone` and automatically defaults `--host` to `0.0.0.0` (while keeping pairing-token authentication, Werkzeug `?token=[REDACTED]` log filtering, and per-IP `429` rate limiting enabled) and advertises `http://localhost:8765`.
+  * Binding to `0.0.0.0` or `::` without a token prints a `[SECURITY WARNING]` to `stderr`.
   * `web_server.py` automatically permits `*.linux.test` origins (such as `http://penguin.linux.test:5173`) alongside `localhost` and `127.0.0.1`.
   * `frontend/app.js` defaults to `http://localhost:8765` and automatically probes `localhost`, `*.linux.test`, and `127.0.0.1` when discovering the bridge.
 * **Common pitfall:** When testing `frontend/` locally with `python3 -m http.server 5173 --directory frontend`, always pass `--frontend-url http://localhost:5173/` (plain `http://` and port `5173`, not `https://localhost/`). Also make sure only one `oak_bridge.py` instance is running on port `8765`.
@@ -166,7 +171,7 @@ Running an OAK-D Lite inside ChromeOS's Linux development environment (**Crostin
 
 ### Components
 * **`oak_bridge.py`** – Dedicated Companion Bridge CLI with Crostini-aware bind defaults, auto-generated pairing token, CORS/PNA setup, `--model`, and `--open` auto-pairing launch link.
-* **`web_server.py`** – Flask HTTP & MJPEG server, bridge security middleware (CORS, PNA, constant-time token verification), REST endpoints, and graceful signal/shutdown cleanup.
+* **`web_server.py`** – Flask HTTP & MJPEG server, bridge security middleware (CORS, PNA, constant-time token verification, per-IP auth & `/api/health` rate limiting, Werkzeug `?token=[REDACTED]` log redaction, and unauthenticated wildcard-bind warning), REST endpoints, and graceful signal/shutdown cleanup.
 * **`oak_manager.py`** – Thread-safe supervisor (`OakLiteManager`), frame rendering for all 12 feeds, 3D projection/measurement, live point cloud & `.ply` export, background Open3D Poisson scanner, live model switching, and leak-free lazy `multiprocessing.shared_memory` lifecycle management.
 * **`oak_worker.py`** – Isolated `spawn`-context worker subprocess with `PR_SET_PDEATHSIG` orphan protection that boots the OAK-D Lite before lazily importing `depthai` and runs RGB + StereoDepth + `SpatialDetectionNetwork` + `FeatureTracker` + `SystemLogger` on the Myriad X VPU.
 * **`oak_device.py`** – USB High-Speed boot helper, `/dev/bus/usb` device-node verification, and hardware diagnostics.
@@ -217,7 +222,7 @@ Scan an object directly from the command line without running the web server:
 ## 7. Test Suites
 
 ### Offline Unit, Bridge Security & Flask API Tests (no camera required)
-Verifies shared memory lifecycle & cleanup, settings validation, all 12 rendered feeds, 3D pinhole projection & ruler math, live point cloud & binary `.ply` export, snapshot/scan library helpers, static frontend cleanliness, CORS + Chrome Private Network Access headers, pairing-token auth, USB device-node diagnostics, orphan worker guard, AI model switcher, and Flask HTTP routes:
+Verifies all **17 tests** covering shared memory lifecycle & cleanup, settings validation, all 12 rendered feeds, 3D pinhole projection & ruler math, live point cloud & binary `.ply` export, snapshot/scan library helpers, static frontend cleanliness, CORS + Chrome Private Network Access headers, pairing-token auth, Werkzeug access-log token redaction, unauthenticated wildcard-bind warning, per-IP auth & `/api/health` rate limiting, USB device-node diagnostics, orphan worker guard, AI model switcher, and Flask HTTP routes:
 ```bash
 PYTHONPATH=. .venv/bin/pytest -v tests/test_web_and_manager.py
 ```

@@ -22,7 +22,13 @@ import urllib.request
 import webbrowser
 
 from oak_worker import DEFAULT_AI_MODEL
-from web_server import build_launch_url, configure_bridge, manager, run_server
+from web_server import (
+    build_launch_url,
+    configure_bridge,
+    install_log_redaction,
+    manager,
+    run_server,
+)
 
 
 def _open_when_ready(health_url: str, target_url: str, timeout_sec: float = 5.0):
@@ -163,6 +169,7 @@ def main():
         else:
             print("  Warning: --open requested without --frontend-url or --serve-ui.")
 
+    install_log_redaction()
     run_server(args.host, args.port)
 
 

@@ -13,10 +13,15 @@ prefer the dedicated companion bridge CLI:
 import argparse
 import atexit
 import hmac
+import logging
 import math
 import os
+import re
 import signal
 import sys
+import threading
+import time
+from collections import defaultdict, deque
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import urlencode, urlparse
@@ -25,6 +30,93 @@ from flask import Flask, Response, jsonify, request, send_from_directory
 
 from oak_manager import COLORMAPS, OakLiteManager
 from oak_worker import DEFAULT_AI_MODEL
+
+_TOKEN_QS_RE = re.compile(r"([?&]token=)[^&\s\"']+", re.IGNORECASE)
+
+
+class RedactTokenLogFilter(logging.Filter):
+    """Strip ?token=<value> from Werkzeug/Flask access log messages."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+        except Exception:
+            return True
+        if "token=" in msg.lower():
+            record.msg = _TOKEN_QS_RE.sub(r"\1[REDACTED]", msg)
+            record.args = ()
+        return True
+
+
+def install_log_redaction() -> None:
+    werkzeug_logger = logging.getLogger("werkzeug")
+    if not any(isinstance(f, RedactTokenLogFilter) for f in werkzeug_logger.filters):
+        werkzeug_logger.addFilter(RedactTokenLogFilter())
+
+
+_AUTH_FAILURES: Dict[str, deque] = defaultdict(deque)
+_HEALTH_REQUESTS: Dict[str, deque] = defaultdict(deque)
+_AUTH_LOCK = threading.Lock()
+_MAX_FAILS = 10
+_HEALTH_MAX_REQUESTS = 60
+_WINDOW_SEC = 60.0
+
+
+def warn_if_unauthenticated_wildcard(host: str, token: Optional[str]) -> None:
+    if host in ("0.0.0.0", "::") and not token:
+        print(
+            "[SECURITY WARNING] Binding to "
+            f"{host} WITHOUT --token authentication. "
+            "Anyone who can reach this interface can access camera streams "
+            "and controls. Pass --token <secret> on untrusted networks.",
+            file=sys.stderr,
+        )
+
+
+def is_rate_limited(client_ip: str) -> bool:
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        dq = _AUTH_FAILURES.get(client_ip)
+        if not dq:
+            return False
+        while dq and now - dq[0] > _WINDOW_SEC:
+            dq.popleft()
+        if not dq:
+            _AUTH_FAILURES.pop(client_ip, None)
+            return False
+        return len(dq) >= _MAX_FAILS
+
+
+def record_auth_failure(client_ip: str) -> None:
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        dq = _AUTH_FAILURES[client_ip]
+        while dq and now - dq[0] > _WINDOW_SEC:
+            dq.popleft()
+        dq.append(now)
+
+
+def clear_auth_failures(client_ip: str) -> None:
+    with _AUTH_LOCK:
+        _AUTH_FAILURES.pop(client_ip, None)
+
+
+def is_health_rate_limited(client_ip: str) -> bool:
+    now = time.monotonic()
+    with _AUTH_LOCK:
+        dq = _HEALTH_REQUESTS[client_ip]
+        while dq and now - dq[0] > _WINDOW_SEC:
+            dq.popleft()
+        if len(dq) >= _HEALTH_MAX_REQUESTS:
+            return True
+        dq.append(now)
+        return False
+
+
+def reset_rate_limits() -> None:
+    with _AUTH_LOCK:
+        _AUTH_FAILURES.clear()
+        _HEALTH_REQUESTS.clear()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
@@ -199,18 +291,44 @@ def _bridge_before_request():
     if origin and _is_protected_path(request.path) and not is_origin_allowed(origin):
         return jsonify({"ok": False, "error": "Origin not allowed"}), 403
 
-    # Enforce pairing token on all protected endpoints when enabled
-    if _is_protected_path(request.path) and not _is_request_authenticated():
-        return (
-            jsonify(
-                {
-                    "ok": False,
-                    "error": "Unauthorized: valid bridge pairing token required",
-                    "auth_required": True,
-                }
-            ),
-            401,
-        )
+    client_ip = request.remote_addr or "unknown"
+
+    # Cap /api/health request rate and prevent token-oracle brute forcing
+    if request.path == "/api/health":
+        if is_health_rate_limited(client_ip):
+            return jsonify({"ok": False, "error": "Too many requests"}), 429
+        if bridge_config.get("token") and _extract_request_token() is not None:
+            if is_rate_limited(client_ip):
+                return (
+                    jsonify({"ok": False, "error": "Too many failed auth attempts"}),
+                    429,
+                )
+            if not _is_request_authenticated():
+                record_auth_failure(client_ip)
+            else:
+                clear_auth_failures(client_ip)
+        return None
+
+    # Enforce pairing token and per-IP failure rate limiting on protected endpoints
+    if _is_protected_path(request.path) and bridge_config.get("token"):
+        if is_rate_limited(client_ip):
+            return (
+                jsonify({"ok": False, "error": "Too many failed auth attempts"}),
+                429,
+            )
+        if not _is_request_authenticated():
+            record_auth_failure(client_ip)
+            return (
+                jsonify(
+                    {
+                        "ok": False,
+                        "error": "Unauthorized: valid bridge pairing token required",
+                        "auth_required": True,
+                    }
+                ),
+                401,
+            )
+        clear_auth_failures(client_ip)
 
 
 @app.after_request
@@ -463,6 +581,8 @@ def run_server(host: str, port: int):
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, _handle_signal)
 
+    install_log_redaction()
+    warn_if_unauthenticated_wildcard(host, bridge_config.get("token"))
     manager.start()
     try:
         app.run(host=host, port=port, threaded=True, use_reloader=False)

@@ -107,10 +107,12 @@ def client(tmp_path, monkeypatch):
         serve_ui=True,
         frontend_url=None,
     )
+    web_server.reset_rate_limits()
     web_server.app.config["TESTING"] = True
     try:
         yield web_server.app.test_client(), test_mgr
     finally:
+        web_server.reset_rate_limits()
         web_server.configure_bridge(
             mode="standalone",
             token=None,
@@ -661,3 +663,232 @@ def test_ai_model_switcher_api_and_validation(client, tmp_path):
     assert r_local.status_code == 200
     assert r_local.get_json()["model"] == str(fake_archive)
     assert test_mgr.reconnect_count == 2
+
+
+def test_werkzeug_token_log_redaction():
+    import logging
+
+    werkzeug_logger = logging.getLogger("werkzeug")
+    prev_filters = list(werkzeug_logger.filters)
+    try:
+        werkzeug_logger.filters[:] = [
+            f for f in werkzeug_logger.filters
+            if not isinstance(f, web_server.RedactTokenLogFilter)
+        ]
+
+        # Idempotent installation
+        web_server.install_log_redaction()
+        web_server.install_log_redaction()
+        installed = [
+            f for f in werkzeug_logger.filters
+            if isinstance(f, web_server.RedactTokenLogFilter)
+        ]
+        assert len(installed) == 1
+        log_filter = installed[0]
+
+        # Werkzeug-style parameterized access log with &token=
+        rec = logging.LogRecord(
+            name="werkzeug",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg='%s - - [%s] "%s" %s %s',
+            args=(
+                "127.0.0.1",
+                "29/Dec/2026 15:08:21",
+                "GET /stream/spatial_ai?fps=15&token=secret192bitToken_ABC-123&extra=1 HTTP/1.1",
+                200,
+                "-",
+            ),
+            exc_info=None,
+        )
+        assert log_filter.filter(rec) is True
+        rendered = rec.getMessage()
+        assert "secret192bitToken_ABC-123" not in rendered
+        assert "fps=15&token=[REDACTED]&extra=1" in rendered
+
+        # Leading ?TOKEN= (case-insensitive)
+        rec_qs = logging.LogRecord(
+            name="werkzeug",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg='127.0.0.1 - - "GET /stream/rgb?TOKEN=my-secret-value HTTP/1.1" 200 -',
+            args=(),
+            exc_info=None,
+        )
+        assert log_filter.filter(rec_qs) is True
+        rendered_qs = rec_qs.getMessage()
+        assert "my-secret-value" not in rendered_qs
+        assert "?TOKEN=[REDACTED] HTTP/1.1" in rendered_qs
+
+        # Unrelated log messages are untouched
+        rec_plain = logging.LogRecord(
+            name="werkzeug",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg='127.0.0.1 - - "GET /api/health HTTP/1.1" %s -',
+            args=(200,),
+            exc_info=None,
+        )
+        assert log_filter.filter(rec_plain) is True
+        assert rec_plain.getMessage() == '127.0.0.1 - - "GET /api/health HTTP/1.1" 200 -'
+
+        # Malformed format args do not raise or drop the record
+        rec_bad = logging.LogRecord(
+            name="werkzeug",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="bad %d format",
+            args=("not-an-int",),
+            exc_info=None,
+        )
+        assert log_filter.filter(rec_bad) is True
+    finally:
+        werkzeug_logger.filters[:] = prev_filters
+
+
+def test_warn_if_unauthenticated_wildcard(capsys):
+    # Wildcard IPv4 and IPv6 without token emit warning to stderr
+    for host in ("0.0.0.0", "::"):
+        web_server.warn_if_unauthenticated_wildcard(host, None)
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "[SECURITY WARNING]" in captured.err
+        assert host in captured.err
+
+    # Wildcard WITH token is silent
+    web_server.warn_if_unauthenticated_wildcard("0.0.0.0", "secret-token")
+    captured = capsys.readouterr()
+    assert captured.err == ""
+
+    # Loopback without token is silent
+    web_server.warn_if_unauthenticated_wildcard("127.0.0.1", None)
+    captured = capsys.readouterr()
+    assert captured.err == ""
+
+
+def test_auth_failure_rate_limiting_and_window_expiry(client, monkeypatch):
+    c, _ = client
+    secret = "rate-limit-test-token"
+    web_server.configure_bridge(
+        mode="bridge",
+        token=secret,
+        allow_origins=[],
+        serve_ui=False,
+        frontend_url=None,
+    )
+
+    fake_now = [1000.0]
+    monkeypatch.setattr(web_server.time, "monotonic", lambda: fake_now[0])
+
+    # Requests 1-10 with bad token return 401
+    for i in range(10):
+        r = c.get(
+            "/api/status",
+            headers={"X-Bridge-Token": "wrong"},
+            environ_base={"REMOTE_ADDR": "192.168.1.50"},
+        )
+        assert r.status_code == 401, f"Request {i + 1} expected 401, got {r.status_code}"
+
+    # Request 11 returns 429 (even with valid token until window expires)
+    r11 = c.get(
+        "/api/status",
+        headers={"X-Bridge-Token": "wrong"},
+        environ_base={"REMOTE_ADDR": "192.168.1.50"},
+    )
+    assert r11.status_code == 429
+    assert "Too many failed auth attempts" in r11.get_json()["error"]
+
+    r11_valid = c.get(
+        "/api/status",
+        headers={"X-Bridge-Token": secret},
+        environ_base={"REMOTE_ADDR": "192.168.1.50"},
+    )
+    assert r11_valid.status_code == 429
+
+    # A different client IP is unaffected
+    r_other = c.get(
+        "/api/status",
+        headers={"X-Bridge-Token": secret},
+        environ_base={"REMOTE_ADDR": "192.168.1.51"},
+    )
+    assert r_other.status_code == 200
+
+    # Advancing time past the 60s window lifts the lockout and clears on valid auth
+    fake_now[0] += web_server._WINDOW_SEC + 1.0
+    r_after = c.get(
+        "/api/status",
+        headers={"X-Bridge-Token": secret},
+        environ_base={"REMOTE_ADDR": "192.168.1.50"},
+    )
+    assert r_after.status_code == 200
+
+    # Successful auth before reaching the limit resets the failure counter
+    for _ in range(5):
+        assert (
+            c.get(
+                "/api/status",
+                headers={"X-Bridge-Token": "wrong"},
+                environ_base={"REMOTE_ADDR": "192.168.1.52"},
+            ).status_code
+            == 401
+        )
+    assert (
+        c.get(
+            "/api/status",
+            headers={"X-Bridge-Token": secret},
+            environ_base={"REMOTE_ADDR": "192.168.1.52"},
+        ).status_code
+        == 200
+    )
+    for _ in range(9):
+        assert (
+            c.get(
+                "/api/status",
+                headers={"X-Bridge-Token": "wrong"},
+                environ_base={"REMOTE_ADDR": "192.168.1.52"},
+            ).status_code
+            == 401
+        )
+
+
+def test_health_endpoint_rate_limit_and_token_oracle_guard(client, monkeypatch):
+    c, _ = client
+    secret = "health-guard-token"
+    web_server.configure_bridge(
+        mode="bridge",
+        token=secret,
+        allow_origins=[],
+        serve_ui=False,
+        frontend_url=None,
+    )
+
+    fake_now = [2000.0]
+    monkeypatch.setattr(web_server.time, "monotonic", lambda: fake_now[0])
+
+    # Brute-forcing tokens against /api/health trips auth rate limit on request 11
+    for _ in range(10):
+        r = c.get(
+            "/api/health",
+            headers={"X-Bridge-Token": "guess"},
+            environ_base={"REMOTE_ADDR": "10.0.0.5"},
+        )
+        assert r.status_code == 200
+        assert r.get_json()["authenticated"] is False
+
+    r_blocked = c.get(
+        "/api/health",
+        headers={"X-Bridge-Token": "guess"},
+        environ_base={"REMOTE_ADDR": "10.0.0.5"},
+    )
+    assert r_blocked.status_code == 429
+
+    # Hammering /api/health without a token hits the per-IP health request cap
+    for _ in range(web_server._HEALTH_MAX_REQUESTS):
+        r = c.get("/api/health", environ_base={"REMOTE_ADDR": "10.0.0.6"})
+        assert r.status_code == 200
+    r_cap = c.get("/api/health", environ_base={"REMOTE_ADDR": "10.0.0.6"})
+    assert r_cap.status_code == 429
